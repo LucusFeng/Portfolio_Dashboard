@@ -3,11 +3,13 @@ from typing import List, Optional
 
 import sqlite3
 
+from app.repository.runs import latest_run_message
 from app.services.batch_pnl import LotPnlRow, get_batch_pnl
 from app.services.cash import CashData, get_cash
 from app.services.growth import ContributionWealthPoint, get_contribution_wealth_series
+from app.services.market_data import PriceCheck, price_check_warnings
 from app.services.nav import get_consolidated_twr
-from app.services.portfolio import AccountSummary, HoldingRow, PortfolioData, get_portfolio
+from app.services.portfolio import AccountSummary, PortfolioData, get_portfolio
 
 
 @dataclass(frozen=True)
@@ -20,10 +22,13 @@ class DashboardData(PortfolioData):
     contributions_total_cad: Optional[float]
     simple_return_pct: Optional[float]
     time_weighted_return_pct: Optional[float]
+    market_data_message: Optional[str]
+    price_checks: List[PriceCheck]
 
 
 def build_dashboard_data(conn: sqlite3.Connection) -> DashboardData:
     portfolio = get_portfolio(conn)
+    market_message = latest_run_message(conn, market_data=True)
     cash = get_cash(conn)
     account_summaries = _with_account_returns(
         portfolio.account_summaries,
@@ -65,6 +70,8 @@ def build_dashboard_data(conn: sqlite3.Connection) -> DashboardData:
         contributions_total_cad=contributions_total_cad,
         simple_return_pct=simple_return_pct,
         time_weighted_return_pct=get_consolidated_twr(conn),
+        market_data_message=market_message,
+        price_checks=price_check_warnings(conn, portfolio.holdings) if market_message else [],
     )
 
 

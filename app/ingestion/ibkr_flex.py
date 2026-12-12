@@ -125,6 +125,7 @@ def parse_flex_statement_metadata(xml_text: str) -> FlexStatementMetadata:
         pnl_ready=pnl_message is None,
         pnl_message=pnl_message,
         pnl_warning=_pnl_zero_fingerprint_warning(root) if pnl_message is None else None,
+        alignment_close=unique_to_dates[0] if to_dates and len(to_dates) == statement_count else None,
     )
 
 
@@ -167,49 +168,87 @@ def _instrument_from_node(node: ET.Element) -> Optional[ParsedInstrument]:
         currency=currency,
         conid=_attr(node, "conid", "conId"),
         isin=_attr(node, "isin"),
+        listing_exchange=_attr(node, "listingExchange"),
     )
 
 
 def parse_flex_positions(xml_text: str) -> List[ParsedPosition]:
-    root = ET.fromstring(xml_text)
-    positions: List[ParsedPosition] = []
+    return [
+        position for node, account_id in _position_nodes(ET.fromstring(xml_text))
+        if (position := _parse_position_row(node, account_id)) is not None
+    ]
 
-    for node in root.iter():
-        tag = node.tag.split("}")[-1]
-        if tag not in {"OpenPosition", "Position"}:
+
+def _position_nodes(node: ET.Element, account_id: Optional[str] = None):
+    tag = node.tag.split("}")[-1]
+    if tag == "FlexStatement":
+        account_id = _attr(node, "accountId", "account_id", "account")
+    if tag in {"OpenPosition", "Position"}:
+        yield node, account_id
+    for child in node:
+        yield from _position_nodes(child, account_id)
+
+
+def _parse_position_row(node: ET.Element, default_account: Optional[str]) -> Optional[ParsedPosition]:
+    instrument = _instrument_from_node(node)
+    if instrument is None:
+        return None
+    quantity = _float(_attr(node, "position", "quantity", "qty"))
+    if quantity is None:
+        return None
+    account_id, account_label = _account(node)
+    if account_id == "UNKNOWN" and default_account:
+        account_id = account_label = default_account
+    return ParsedPosition(
+        account_id, account_label, instrument.asset_class, instrument.symbol,
+        instrument.name, instrument.currency, quantity,
+        _float(_attr(node, "costBasisPrice", "avgCost", "averageCost")), instrument.conid,
+    )
+
+
+def parse_flex_open_position_sets(xml_text: str) -> Dict[str, List[ParsedPosition]]:
+    accounts: Dict[str, List[ParsedPosition]] = {}
+    for statement in ET.fromstring(xml_text).iter():
+        if statement.tag.split("}")[-1] != "FlexStatement" or not _attr(statement, "toDate"):
             continue
-        instrument = _instrument_from_node(node)
-        if instrument is None:
+        sections = [node for node in statement if node.tag.split("}")[-1] == "OpenPositions"]
+        if not sections:
             continue
-        quantity = _float(_attr(node, "position", "quantity", "qty"))
-        if quantity is None:
-            continue
-        account_id, account_label = _account(node)
-        positions.append(
-            ParsedPosition(
-                account_external_id=account_id,
-                account_label=account_label,
-                asset_class=instrument.asset_class,
-                symbol=instrument.symbol,
-                name=instrument.name,
-                currency=instrument.currency,
-                quantity=quantity,
-                avg_cost=_float(_attr(node, "costBasisPrice", "avgCost", "averageCost")),
-                conid=instrument.conid,
+        statement_account = _attr(statement, "accountId", "account_id", "account")
+        nodes = [
+            node for section in sections for node in section.iter()
+            if node.tag.split("}")[-1] in {"OpenPosition", "Position"}
+        ]
+        if any(
+            not _attr(node, "assetCategory", "assetClass")
+            or (
+                normalize_asset_class(_attr(node, "assetCategory", "assetClass")) in SUPPORTED_ASSET_CLASSES
+                and (_instrument_from_node(node) is None or _attr(node, "position", "quantity", "qty") is None)
             )
-        )
-
-    return positions
+            for node in nodes
+        ):
+            continue
+        account_ids = {
+            _attr(node, "accountId", "account_id", "account") or statement_account
+            for node in nodes
+        }
+        if statement_account and not account_ids:
+            account_ids.add(statement_account)
+        for account_id in account_ids:
+            if account_id:
+                accounts.setdefault(account_id, [])
+        for node in nodes:
+            position = _parse_position_row(node, statement_account)
+            if position and position.account_external_id in accounts and abs(position.quantity) > 1e-9:
+                accounts[position.account_external_id].append(position)
+    return accounts
 
 
 def parse_flex_position_values(xml_text: str) -> List[ParsedPositionValue]:
     root = ET.fromstring(xml_text)
     values: List[ParsedPositionValue] = []
 
-    for node in root.iter():
-        tag = node.tag.split("}")[-1]
-        if tag not in {"OpenPosition", "Position"}:
-            continue
+    for node, statement_account in _position_nodes(root):
         instrument = _instrument_from_node(node)
         if instrument is None:
             continue
@@ -219,6 +258,8 @@ def parse_flex_position_values(xml_text: str) -> List[ParsedPositionValue]:
         if quantity is None or value_native is None or value_base is None:
             continue
         account_id, account_label = _account(node)
+        if account_id == "UNKNOWN" and statement_account:
+            account_id = account_label = statement_account
         values.append(
             ParsedPositionValue(
                 account_external_id=account_id,
@@ -237,6 +278,7 @@ def parse_flex_position_values(xml_text: str) -> List[ParsedPositionValue]:
                 fifo_pnl_unrealized=_float(_attr(node, "fifoPnlUnrealized")),
                 unrealized_capital_gains_pnl=_float(_attr(node, "unrealizedCapitalGainsPnl")),
                 unrealized_fx_pnl=_float(_attr(node, "unrealizedlFxPnl", "unrealizedFxPnl")),
+                listing_exchange=instrument.listing_exchange,
             )
         )
 

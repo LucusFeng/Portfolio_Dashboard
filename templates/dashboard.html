@@ -126,12 +126,15 @@
       {% if data.last_ingestion_message %}
         <p class="muted">Last run: {{ data.last_ingestion_message }}</p>
       {% endif %}
+      {% if data.market_data_message %}
+        <p class="muted">Market data: {{ data.market_data_message }}</p>
+      {% endif %}
     </div>
     <div class="actions">
       <form method="post" action="/refresh/transactions"><button type="submit">Refresh all</button></form>
       <form method="post" action="/refresh/transactions/login1"><button class="secondary" type="submit">Refresh login1</button></form>
       <form method="post" action="/refresh/transactions/login2"><button class="secondary" type="submit">Refresh login2</button></form>
-      <form method="post" action="/refresh/prices"><button class="secondary" type="submit">Refresh prices</button></form>
+      <form method="post" action="/refresh/market-data"><button class="secondary" type="submit">Refresh market data</button></form>
       <form method="post" action="/refresh/reference"><button class="secondary" type="submit">Enrich reference</button></form>
       <form method="post" action="/dev/reset-db"><button class="secondary danger" type="submit">Reset DB</button></form>
       <form class="upload" method="post" action="/upload/flex" enctype="multipart/form-data">
@@ -193,7 +196,7 @@
           {% for account in data.account_summaries %}
           <tr>
             <td>{{ account.account_label }}</td>
-            <td>{% if account.snapshot_date %}{{ account.snapshot_date }}{% if account.account_broker == "CIBC" and account.statement_generated_at %} (CSV report){% endif %}{% else %}-{% endif %}</td>
+            <td>{% if account.snapshot_date %}{{ account.snapshot_date }}{% if account.mixed_mark_dates %} (mixed marks){% elif account.has_cibc_seed_marks %} (CSV report){% endif %}{% else %}-{% endif %}</td>
             <td>{% if account.statement_generated_at %}{{ account.statement_generated_at }}{% if account.account_broker == "CIBC" %} ET{% endif %}{% else %}-{% endif %}</td>
             <td>{% if account.ingested_at %}{{ account.ingested_at }}{% else %}-{% endif %}</td>
             <td class="num">${{ "%.2f"|format(account.market_value_cad) }}</td>
@@ -269,6 +272,27 @@
     </section>
     {% endif %}
 
+    {% if data.price_checks %}
+    <section>
+      <h2>IBKR Price Checks</h2>
+      <table>
+        <thead>
+          <tr><th>Account</th><th>Symbol</th><th>Flex close</th><th class="num">Flex mark</th><th class="num">Yahoo close</th><th class="num">Difference</th></tr>
+        </thead>
+        <tbody>
+          {% for row in data.price_checks %}
+          <tr>
+            <td>{{ row.account_label }}</td><td>{{ row.symbol }}</td><td>{{ row.date }}</td>
+            <td class="num">{{ "%.4f"|format(row.flex_price) }} {{ row.currency }}</td>
+            <td class="num">{% if row.market_price is not none %}{{ "%.4f"|format(row.market_price) }} {{ row.currency }}{% else %}No comparable close{% endif %}</td>
+            <td class="num warn">{% if row.diff_pct is not none %}{{ "%+.2f"|format(row.diff_pct) }}%{% else %}-{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% endif %}
+
     <section>
       <h2>Consolidated Holdings</h2>
       <table>
@@ -321,7 +345,7 @@
             <td class="num">{{ "%.4f"|format(row.quantity) }}</td>
             <td class="num">{% if row.avg_cost is not none %}{{ "%.2f"|format(row.avg_cost) }}{% else %}-{% endif %}</td>
             <td class="num">{% if row.cost_basis is not none %}{{ "%.2f"|format(row.cost_basis) }} {{ row.currency }}{% else %}-{% endif %}</td>
-            <td>{{ row.value_source }}</td>
+            <td>{{ row.value_source }}{% if row.market_bar_date %}<br><small class="muted">{{ row.market_bar_date }}{% if row.currency == "USD" %} / FX: {{ row.market_fx_source }}{% endif %}</small>{% elif row.value_source == "CIBC" %}<br><small class="muted">CSV report {{ row.snapshot_date }}</small>{% endif %}</td>
             <td class="num">{% if row.price is not none %}{{ "%.2f"|format(row.price) }} {{ row.currency }}{% else %}-{% endif %}</td>
             <td class="num">{% if row.market_value is not none %}{{ "%.2f"|format(row.market_value) }} {{ row.currency }}{% else %}-{% endif %}</td>
             <td class="num">{% if row.market_value_cad is not none %}${{ "%.2f"|format(row.market_value_cad) }}{% else %}-{% endif %}</td>

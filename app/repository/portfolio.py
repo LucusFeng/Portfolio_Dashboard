@@ -19,18 +19,43 @@ def latest_position_marks(conn: sqlite3.Connection):
              AND d.instrument_id = pos.instrument_id
              AND d.snapshot_date = pos.snapshot_date
         ),
-        latest_value_date AS (
-            SELECT account_id, instrument_id, MAX(snapshot_date) AS snapshot_date
-            FROM position_values
-            GROUP BY account_id, instrument_id
-        ),
-        latest_value AS (
+        eligible_value AS (
             SELECT pv.*
             FROM position_values pv
-            JOIN latest_value_date d
-              ON d.account_id = pv.account_id
-             AND d.instrument_id = pv.instrument_id
-             AND d.snapshot_date = pv.snapshot_date
+            LEFT JOIN flex_open_position_snapshots fs ON fs.account_id = pv.account_id
+            LEFT JOIN flex_open_position_members fm
+              ON fm.account_id = pv.account_id AND fm.instrument_id = pv.instrument_id
+            WHERE fs.account_id IS NULL OR (
+                  fm.instrument_id IS NOT NULL AND pv.snapshot_date = fs.close_date
+                  AND pv.content_hash = fs.content_hash
+            )
+        ),
+        current_value AS (
+            SELECT * FROM (
+                SELECT pv.*, ROW_NUMBER() OVER (
+                    PARTITION BY account_id, instrument_id ORDER BY snapshot_date DESC
+                ) AS rank
+                FROM eligible_value pv
+            )
+            WHERE rank = 1 AND ABS(quantity) > 1e-9
+        ),
+        unmarked_ibkr AS (
+            SELECT fm.account_id, fm.instrument_id, fm.quantity, fs.close_date AS snapshot_date,
+                   fs.statement_generated_at, fs.ingested_at, fs.content_hash
+            FROM flex_open_position_members fm
+            JOIN flex_open_position_snapshots fs ON fs.account_id = fm.account_id
+            UNION ALL
+            SELECT pos.account_id, pos.instrument_id, pos.quantity, pos.snapshot_date,
+                   pos.statement_generated_at, pos.ingested_at, pos.content_hash
+            FROM latest_position pos
+            JOIN accounts a ON a.id = pos.account_id AND a.broker = 'IBKR'
+            WHERE NOT EXISTS (
+                SELECT 1 FROM flex_open_position_snapshots fs WHERE fs.account_id = pos.account_id
+            )
+              AND EXISTS (
+                SELECT 1 FROM lots l WHERE l.account_id = pos.account_id
+                  AND l.instrument_id = pos.instrument_id AND l.remaining_qty > 1e-9
+            )
         ),
         lot_cost AS (
             SELECT account_id, instrument_id,
@@ -85,11 +110,18 @@ def latest_position_marks(conn: sqlite3.Connection):
             ev.pnl_message,
             ev.pnl_warning,
             CASE WHEN pv.source = :cibc_seed THEN 'CIBC' ELSE 'IBKR Flex' END AS value_source,
-            pv.fx_rate_to_base AS position_fx_rate
-        FROM latest_value pv
+            pv.fx_rate_to_base AS position_fx_rate,
+            i.listing_exchange,
+            m.bar_date AS market_bar_date,
+            m.price AS market_price,
+            m.fx_rate AS market_fx_rate,
+            m.fx_source AS market_fx_source,
+            m.status AS market_status
+        FROM current_value pv
         JOIN accounts a ON a.id = pv.account_id
         JOIN instruments i ON i.id = pv.instrument_id
         LEFT JOIN evidence_store ev ON ev.content_hash = pv.content_hash
+        LEFT JOIN cibc_market_marks m ON m.seed_id = pv.id AND pv.source = :cibc_seed
         LEFT JOIN latest_position pos
           ON pos.account_id = pv.account_id
          AND pos.instrument_id = pv.instrument_id
@@ -127,7 +159,8 @@ def latest_position_marks(conn: sqlite3.Connection):
             NULL AS pnl_message,
             NULL AS pnl_warning,
             'Price' AS value_source,
-            NULL AS position_fx_rate
+            NULL AS position_fx_rate,
+            i.listing_exchange, NULL, NULL, NULL, NULL, NULL
         FROM latest_position pos
         JOIN accounts a ON a.id = pos.account_id
         JOIN instruments i ON i.id = pos.instrument_id
@@ -136,6 +169,10 @@ def latest_position_marks(conn: sqlite3.Connection):
           ON lc.account_id = pos.account_id
          AND lc.instrument_id = pos.instrument_id
         WHERE a.broker != 'IBKR'
+          AND EXISTS (
+              SELECT 1 FROM lots l WHERE l.account_id = pos.account_id
+                AND l.instrument_id = pos.instrument_id AND l.remaining_qty > 1e-9
+          )
           AND NOT EXISTS (
               SELECT 1 FROM position_values seed
               WHERE seed.account_id = pos.account_id AND seed.source = :cibc_seed
@@ -153,10 +190,10 @@ def latest_position_marks(conn: sqlite3.Connection):
             i.asset_class,
             i.currency AS instrument_currency,
             pos.quantity,
-            pos.quantity AS derived_quantity,
-            pos.avg_cost,
+            lc.lot_quantity AS derived_quantity,
+            lc.avg_cost,
             lc.cost_basis,
-            pos.cost_currency,
+            lc.cost_currency,
             NULL AS price,
             NULL AS price_currency,
             NULL AS flex_value_native,
@@ -170,12 +207,13 @@ def latest_position_marks(conn: sqlite3.Connection):
             ev.pnl_message,
             ev.pnl_warning,
             'IBKR Flex' AS value_source,
-            NULL AS position_fx_rate
-        FROM latest_position pos
+            NULL AS position_fx_rate,
+            i.listing_exchange, NULL, NULL, NULL, NULL, NULL
+        FROM unmarked_ibkr pos
         JOIN accounts a ON a.id = pos.account_id
         JOIN instruments i ON i.id = pos.instrument_id
         LEFT JOIN evidence_store ev ON ev.content_hash = pos.content_hash
-        LEFT JOIN latest_value pv
+        LEFT JOIN current_value pv
           ON pv.account_id = pos.account_id
          AND pv.instrument_id = pos.instrument_id
         LEFT JOIN lot_cost lc
@@ -203,19 +241,6 @@ def open_lot_marks(conn: sqlite3.Connection):
             ) latest
               ON latest.instrument_id = p.instrument_id
              AND latest.as_of = p.as_of
-        ),
-        latest_value_date AS (
-            SELECT account_id, instrument_id, MAX(snapshot_date) AS snapshot_date
-            FROM position_values
-            GROUP BY account_id, instrument_id
-        ),
-        latest_value AS (
-            SELECT pv.*
-            FROM position_values pv
-            JOIN latest_value_date d
-              ON d.account_id = pv.account_id
-             AND d.instrument_id = pv.instrument_id
-             AND d.snapshot_date = pv.snapshot_date
         )
         SELECT
             a.id AS account_id,
@@ -243,10 +268,19 @@ def open_lot_marks(conn: sqlite3.Connection):
         JOIN accounts a ON a.id = l.account_id
         JOIN instruments i ON i.id = l.instrument_id
         LEFT JOIN latest_price pr ON pr.instrument_id = i.id
-        LEFT JOIN latest_value pv
-          ON pv.account_id = l.account_id
-         AND pv.instrument_id = l.instrument_id
+        LEFT JOIN flex_open_position_snapshots fs ON fs.account_id = l.account_id
+        LEFT JOIN position_values pv ON pv.id = (
+            SELECT v.id FROM position_values v
+            WHERE v.account_id = l.account_id AND v.instrument_id = l.instrument_id
+              AND (fs.account_id IS NULL OR (
+                  v.snapshot_date = fs.close_date AND v.content_hash = fs.content_hash
+              ))
+            ORDER BY v.snapshot_date DESC LIMIT 1
+        )
+        LEFT JOIN flex_open_position_members fm
+          ON fm.account_id = l.account_id AND fm.instrument_id = l.instrument_id
         WHERE l.remaining_qty > 1e-9
+          AND (fs.account_id IS NULL OR fm.instrument_id IS NOT NULL)
           AND NOT EXISTS (
               SELECT 1 FROM position_values seed
               WHERE seed.account_id = l.account_id AND seed.source = :cibc_seed
@@ -311,7 +345,14 @@ def latest_reconciliation_warnings(conn: sqlite3.Connection):
         FROM reconciliations r
         JOIN accounts a ON a.id = r.account_id
         JOIN instruments i ON i.id = r.instrument_id
+        LEFT JOIN flex_open_position_snapshots fs ON fs.account_id = r.account_id
+        LEFT JOIN flex_open_position_members fm
+          ON fm.account_id = r.account_id AND fm.instrument_id = r.instrument_id
         WHERE r.status != 'ok'
+          AND (fs.account_id IS NULL OR (
+              fm.instrument_id IS NOT NULL AND r.snapshot_date = fs.close_date
+              AND r.content_hash = fs.content_hash
+          ))
         ORDER BY r.created_at DESC, a.label, i.symbol
         LIMIT 20
         """

@@ -10,6 +10,7 @@ class FlexStatementMetadata:
     pnl_ready: bool = True
     pnl_message: Optional[str] = None
     pnl_warning: Optional[str] = None
+    alignment_close: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,7 @@ class ParsedInstrument:
     currency: str
     conid: Optional[str] = None
     isin: Optional[str] = None
+    listing_exchange: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,22 @@ class ParsedPositionValue:
     unrealized_capital_gains_pnl: Optional[float] = None
     unrealized_fx_pnl: Optional[float] = None
     book_value_native: Optional[float] = None
+    listing_exchange: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class MarketDataBar:
+    instrument_id: int
+    yahoo_ticker: str
+    date: str
+    currency: str
+    close: float
+    open: Optional[float] = None
+    high: Optional[float] = None
+    low: Optional[float] = None
+    adjusted_close: Optional[float] = None
+    volume: Optional[float] = None
+    split_ratio: Optional[float] = None
 
 
 @dataclass(frozen=True)

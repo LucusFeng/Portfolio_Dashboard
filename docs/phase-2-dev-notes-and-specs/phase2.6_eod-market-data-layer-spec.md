@@ -33,7 +33,10 @@ account state.
 
 ## Part 1 — New table: `market_data_eod`
 
-`app/repository/db.py` (bump `SCHEMA_VERSION` 12 → 13; dev DB resets on bump, expected):
+Schema v14 adds the market-data tables to the Phase 2.5 database. The migration preserves
+the CIBC seed, Flex evidence, positions, and NAV history. The daily-bar schema below describes
+the data contract. The implementation also stores split ratios and uses the composite
+instrument/date key as its lookup index.
 
 ```sql
 -- Standalone EOD market data (Yahoo Finance). Account-agnostic; keyed by instrument + date.
@@ -77,11 +80,12 @@ fields (yahoo_ticker, date, open, high, low, close, adjusted_close, volume, curr
 ## Part 2 — Yahoo ticker identity
 
 Yahoo uses its own symbol convention: plain symbol for US listings (`AMD`), suffix for others
-(`SHOP.TO` for TSX). The `instruments` table keys by `symbol` + `currency` + `country`.
+(`SHOP.TO` for TSX). Canonical instrument identity uses symbol, currency, and asset class,
+with broker identifiers where available. Phase 2.6 stores listing exchange for ticker resolution.
 
 - Add a resolver `yahoo_ticker_for(instrument)`:
-  - US-listed (country US / currency USD, no suffix needed) → `symbol`.
-  - TSX / Canadian (`.TO` already in symbol, or country CA) → ensure `.TO` suffix.
+  - US listings use the US ticker, including Yahoo share-class separators.
+  - TSX and TSX Venture use the listing exchange or an explicit `.TO` / `.V` suffix.
   - Store the resolved `yahoo_ticker` on each `market_data_eod` row so the fetcher is
     self-describing and mis-maps are visible in the data.
 - Keep the join key as `instrument_id` (not the string) so market data joins cleanly to
@@ -97,9 +101,9 @@ Yahoo uses its own symbol convention: plain symbol for US listings (`AMD`), suff
 - `fetch_eod(tickers: list[str], start: str, end: str) -> list[MarketDataBar]` using
   `yfinance`. Pull OHLCV + adjusted close + volume. `yfinance` returns `Adj Close` distinct
   from `Close` — capture both.
-- **Which instruments to fetch:** the distinct set of instruments that need market data —
-  minimally every instrument held in a CIBC position; optionally all held instruments (so IBKR
-  reconciliation has data too). Make it a parameter: `fetch_for="cibc"` (default) vs `"all"`.
+- Fetch all supported held CIBC and IBKR listings. Validate the returned quote currency.
+  Request unadjusted OHLC and a separate adjusted close with `auto_adjust=False`. Yahoo's
+  request end is exclusive, so pass the day after the agreed close.
 - **Date range — the lookback rule (LOCKED):** every pull fetches a range, never a single day.
   The range start is computed as **the earlier of**:
   1. a **minimum rolling window**: `alignment_date − 7 calendar days` (≈ a trading week — a
@@ -108,9 +112,9 @@ Yahoo uses its own symbol convention: plain symbol for US listings (`AMD`), suff
   2. a **gap-fill anchor**: `latest_market_date(conn) + 1 day` (the day after the newest row
      already stored).
 
-  Formally: `start = min(alignment_date − 7d, latest_market_date + 1d)`; `end = alignment_date`
-  (the Flex as-of date — see Part 5). On an **empty table** (no stored rows), `latest_market_date`
-  is undefined → use the 7-day window alone (first pull seeds roughly a week).
+  Apply `start = min(alignment_date − 7d, latest_market_date + 1d)` per instrument, with
+  the seven-day window for a new listing. Also retry from the earliest recorded missing
+  session and extend coverage when needed to check for splits since the CIBC report date.
 
   **Why both:** the 7-day window guarantees a healthy overlap for self-healing on every run;
   the gap-fill anchor guarantees **continuous history with no holes even if the dashboard sits
@@ -135,11 +139,10 @@ Yahoo uses its own symbol convention: plain symbol for US listings (`AMD`), suff
 ### Repository — `app/repository/market_data.py` (new)
 - `upsert_market_data(conn, bars)` → upsert on `(instrument_id, date)`.
 - `get_eod(conn, instrument_id, date)` → one bar (exact date).
-- `get_eod_asof(conn, instrument_id, date)` → the bar on `date`, or the most recent bar
-  **on-or-before** `date` (handles weekends/holidays: if the Flex as-of date is a date Yahoo
-  has no bar for, fall back to the latest prior trading day).
-- `latest_market_date(conn)` → max `date` present (used as the gap-fill anchor in Part 3's
-  lookback rule; returns None on an empty table).
+- Resolve the expected session with the listing's exchange calendar. On a weekend or holiday,
+  require the bar from the previous trading session. During a missing trading-day bar, retain
+  the last usable valuation and show its actual date.
+- Use each instrument's latest stored date as the gap-fill anchor.
 - `compute_lookback_start(conn, alignment_date)` → implements the LOCKED rule:
   `min(alignment_date − 7 calendar days, latest_market_date + 1 day)`, or `alignment_date − 7d`
   when the table is empty. Keep this as a small, unit-tested pure function.
@@ -152,10 +155,10 @@ CIBC positions are seeded with cost/quantity but need a daily mark. Wire the CIB
 market-data close:
 
 - When building CIBC holdings for display, for each CIBC position:
-  - `mark = get_eod_asof(conn, instrument_id, cibc_as_of_date).close`
+  - `mark = raw close from the expected trading session`
   - `value_native = quantity × mark`
-  - `value_base = value_native × fx` (USD→CAD; fx from the existing portfolio-wide rate / the
-    seeded CIBC fx, consistent with the CIBC seeding spec)
+  - `value_base = value_native × fx` using the aligned Flex USD/CAD rate when available,
+    with the CIBC CSV rate as a labeled fallback
   - `unrealized_pnl (USD) = value_native − cost_basis` (cost_basis seeded from the CSV)
 
   **PnL definition (LOCKED): total unrealized PnL** = market value − cost basis (the lifetime
@@ -164,18 +167,11 @@ market-data close:
   and consolidate consistently. **Day-over-day "daily change" PnL is explicitly NOT in scope
   here** — it's a deferred, cross-broker "second-day" item (it needs two dated bars per position
   and would be added for IBKR and CIBC together, not just CIBC). Do not compute it in this spec.
-- **Where this lives:** two viable approaches —
-  - **(Recommended) Refresh CIBC `position_values` from market data.** A service step
-    recomputes CIBC rows' `value_native`/`value_base`/`mark_price` from the market-data close
-    at the aligned date and upserts them (source stays `cibc_csv_holdings`, or a new
-    `cibc_market_priced` to distinguish seeded-mark vs market-mark). Keeps the read path
-    unchanged — CIBC still flows through the `position_values` branch of
-    `latest_position_marks`.
-  - Alternative: compute the CIBC mark at read time via a join. More complex join logic in an
-    already-large query; prefer the refresh approach.
-- **If no market-data bar exists** for a CIBC instrument at the aligned date → fall back to the
-  seeded CSV `Closing price` (the snapshot's own mark) and flag the row as "seeded mark (no
-  market data)". Never show a blank.
+- Store the accepted close, bar date, and FX source in a market-mark row keyed to the
+  active CSV position. The valuation uses that row with the original seed quantity
+  and book value. Replacing the seed removes old marks, including those from sold listings.
+- Missing or unusable data holds the last accepted valuation, with the CSV mark as the
+  initial fallback. Flag a split since the report for a new CSV before applying newer prices.
 
 ---
 
@@ -184,22 +180,16 @@ market-data close:
 This is the requirement that prevents a confusing dashboard. **CIBC must be priced at the IBKR
 Flex snapshot's as-of date, not today's date.**
 
-- **Determine the alignment date** = the latest IBKR `position_values.snapshot_date` (the Flex
-  EOD date the dashboard is currently reflecting). Call it `flex_as_of`. This already exists in
-  the data (it drives the "Data as of X market close" header).
-- **CIBC consumes market data at `flex_as_of`**, via `get_eod_asof(instrument_id, flex_as_of)`.
-  So if today is T and Flex reports T-1, CIBC is priced at T-1's close — matching IBKR.
+- The alignment date is the shared statement close across every configured Flex login.
+  An accepted dated statement can qualify with zero open positions.
+- CIBC consumes the raw close for the expected trading session on or before that date,
+  subject to the seed date and split checks.
 - **The daily market-data pull should target `flex_as_of`**, not `today`. When the daily job
   runs, it fetches the EOD bar for the Flex as-of date (and any missing recent dates to
   backfill gaps). This keeps the market-data series synced to the same date the rest of the
   dashboard reflects.
-- **Edge case — mixed snapshot dates:** the dashboard already handles accounts with different
-  close dates (the mixed-date banner). CIBC aligns to the IBKR consolidated as-of date used for
-  the headline; if IBKR accounts themselves disagree, use the same "latest complete" date the
-  existing logic picks. Document that CIBC follows the dashboard's as-of, whatever that resolves
-  to.
-- **Result:** one coherent as-of date across IBKR (from Flex) and CIBC (market data at the Flex
-  date). The header's "Data as of X" is true for every position, not just IBKR.
+- A mixed-date or incomplete all-login refresh holds CIBC at its last usable valuation.
+  The dashboard exposes statement dates and actual valuation dates.
 
 ---
 
@@ -210,12 +200,9 @@ IBKR keeps inheriting value/PnL from Flex. Market data is a **data-quality check
 - For each IBKR position, compare:
   - `ibkr_derived_price` = `COALESCE(mark_price, value_native/quantity)` (the figure in the
     screenshot — what we already compute in `latest_position_marks`).
-  - `market_close` = `get_eod_asof(instrument_id, flex_as_of).close`.
+  - `market_close` is the raw close for that holding's own Flex date and quote currency.
   - `diff_pct = (ibkr_derived_price − market_close) / market_close`.
-- Store or surface the comparison (a reconciliation view/section, or a per-row flag when
-  `abs(diff_pct)` exceeds a tolerance, e.g. 0.5–1%). Small diffs are expected (IBKR mark vs
-  Yahoo close can differ slightly — different snapshot instant, adjusted vs raw). Large diffs
-  flag a data problem (wrong ticker mapping, stale Flex, corporate action).
+- The price-check table reports differences beyond 1% and missing comparable closes.
 - **This never overrides Flex.** It's a monitor. Keep it clearly separate from valuation so the
   "mirror IBKR" principle holds.
 - Use **raw `close`** (not adjusted) for the IBKR price reconciliation, since IBKR's mark is a
@@ -236,8 +223,8 @@ alignment-date dependency.
 
 2. **IBKR Flex pull runs FIRST.** Existing behavior — ingest all logins, write
    `position_values`, establish the snapshot. This produces `flex_as_of` (Part 5), which every
-   later step keys off. (Also exposed as its own `POST /refresh/market-data` for manual/debug
-   runs, which resolves `flex_as_of` from the latest stored IBKR snapshot.)
+   later step keys off when all logins return the same close. The manual
+   `POST /refresh/market-data` route uses the shared close from stored accepted statements.
 
 3. **Market-data pull runs SECOND**, now that `flex_as_of` is known:
    - `alignment_date = flex_as_of`.
@@ -253,21 +240,18 @@ alignment-date dependency.
    - Record a run (`record_run(conn, "market_data", ...)`).
 
 4. **CIBC reprice + consolidate runs THIRD:**
-   - For each CIBC position, read the market bar at `flex_as_of` via
-     `get_eod_asof(instrument_id, flex_as_of)` (weekend/holiday → most-recent-prior bar).
+   - For each CIBC seed position, read the market bar for the expected exchange session.
    - Recompute `value_native = qty × close`, `value_base = value_native × fx`,
      **total unrealized PnL = value_native − cost_basis** (the LOCKED definition), and upsert
-     the CIBC `position_values` rows at `flex_as_of`.
-   - CIBC now sits at the **same as-of date as IBKR**, so the consolidated view (Holdings,
-     Accounts, grand total, the upcoming weight/pie visuals) is one coherent, date-aligned
-     picture. No today-vs-T-1 mismatch.
+     the CIBC market mark linked to the seed row.
+   - Aligned marks update holdings and totals. Fallback valuations retain their source and date.
    - IBKR reconciliation (Part 6) can run alongside this step since it reads the same bars.
 
 ### Fail-soft (LOCKED)
 
 - A market-data fetch failure (Yahoo unreachable, ticker returns nothing) records a failed/
-  partial run but **does not break IBKR ingestion** and **does not blank CIBC** — CIBC falls
-  back to its seeded CSV `Closing price` and the row is flagged "seeded mark (no market data)".
+  partial run alongside the committed Flex result. CIBC retains its last usable mark, with
+  the seeded CSV `Closing price` as its initial fallback.
 - A partial pull (some tickers succeed, some fail) upserts what succeeded and logs the misses;
   the next refresh's overlap window re-attempts the gaps.
 
@@ -323,6 +307,4 @@ alignment-date dependency.
   together as a new column once this layer's history is accumulating. Not in this spec.
 - Adjusted close is stored but used only where total-return series are needed; point-in-time
   marks and reconciliation use raw close.
-- FX for CIBC CAD value continues to use the portfolio-wide rate (consistent with cash + CIBC
-  seeding specs); a future enhancement could pull a USDCAD EOD series into this same layer for
-  fully date-aligned FX, but that's out of scope here.
+- A dedicated EOD FX series is deferred. CIBC uses aligned Flex FX or the labeled CSV rate.

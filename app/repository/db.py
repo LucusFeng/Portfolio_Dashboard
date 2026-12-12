@@ -3,10 +3,18 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from app.repository.flex_positions import backfill_flex_open_positions
 
-SCHEMA_VERSION = 13
+
+SCHEMA_VERSION = 15
 
 TABLES = [
+    "flex_open_position_members",
+    "flex_open_position_snapshots",
+    "cibc_market_marks",
+    "market_data_eod",
+    "market_data_gaps",
+    "flex_statement_closes",
     "nav_summary",
     "daily_nav",
     "evidence_store",
@@ -51,6 +59,7 @@ CREATE TABLE IF NOT EXISTS instruments (
     sector TEXT,
     industry TEXT,
     country TEXT,
+    listing_exchange TEXT,
     market_cap REAL,
     underlying_instrument_id INTEGER REFERENCES instruments(id),
     attributes TEXT,
@@ -288,6 +297,59 @@ CREATE TABLE IF NOT EXISTS ingestion_runs (
     started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     finished_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS market_data_eod (
+    instrument_id INTEGER NOT NULL REFERENCES instruments(id),
+    date TEXT NOT NULL,
+    yahoo_ticker TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    open REAL,
+    high REAL,
+    low REAL,
+    close REAL NOT NULL CHECK(close > 0),
+    adjusted_close REAL,
+    volume REAL,
+    split_ratio REAL,
+    source TEXT NOT NULL DEFAULT 'yahoo',
+    ingested_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (instrument_id, date)
+);
+
+CREATE TABLE IF NOT EXISTS flex_statement_closes (
+    source TEXT PRIMARY KEY,
+    close_date TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flex_open_position_snapshots (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+    close_date TEXT NOT NULL,
+    statement_generated_at TEXT,
+    ingested_at TEXT NOT NULL,
+    content_hash TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flex_open_position_members (
+    account_id INTEGER NOT NULL REFERENCES flex_open_position_snapshots(account_id),
+    instrument_id INTEGER NOT NULL REFERENCES instruments(id),
+    quantity REAL NOT NULL,
+    PRIMARY KEY (account_id, instrument_id)
+);
+
+CREATE TABLE IF NOT EXISTS market_data_gaps (
+    instrument_id INTEGER PRIMARY KEY REFERENCES instruments(id),
+    retry_from TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cibc_market_marks (
+    seed_id INTEGER PRIMARY KEY REFERENCES position_values(id) ON DELETE CASCADE,
+    alignment_date TEXT NOT NULL,
+    bar_date TEXT,
+    price REAL,
+    fx_rate REAL,
+    fx_source TEXT,
+    status TEXT,
+    ingested_at TEXT
+);
 """
 
 
@@ -322,11 +384,15 @@ def init_db(conn: sqlite3.Connection) -> None:
         _migrate_11_to_12(conn)
     elif version == 11:
         _migrate_11_to_12(conn)
-    elif version not in (12, SCHEMA_VERSION):
+    elif version not in (12, 13, 14, SCHEMA_VERSION):
         _drop_app_tables(conn)
     conn.executescript(SCHEMA)
     if version in (8, 9, 10, 11, 12):
         _migrate_12_to_13(conn)
+    if 8 <= version <= 13:
+        _migrate_13_to_14(conn)
+    if 8 <= version <= 14:
+        backfill_flex_open_positions(conn)
     conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
     conn.commit()
 
@@ -423,6 +489,20 @@ def _migrate_12_to_13(conn: sqlite3.Connection) -> None:
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(position_values)")}
     if "book_value_native" not in columns:
         conn.execute("ALTER TABLE position_values ADD COLUMN book_value_native REAL")
+
+
+def _migrate_13_to_14(conn: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(instruments)")}
+    if "listing_exchange" not in columns:
+        conn.execute("ALTER TABLE instruments ADD COLUMN listing_exchange TEXT")
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO flex_statement_closes (source, close_date)
+        SELECT source, MAX(statement_to_date) FROM evidence_store
+        WHERE statement_to_date IS NOT NULL
+        GROUP BY source
+        """
+    )
 
 
 def reset_db(conn: sqlite3.Connection) -> None:

@@ -11,6 +11,7 @@ from app.db import connect, init_db, reset_db, transaction
 from app.ingestion.cibc_csv import parse_cibc_holdings, parse_cibc_transactions
 from app.ingestion.ibkr_flex import (
     FlexClient,
+    parse_flex_open_position_sets,
     parse_flex_statement_metadata,
     parse_flex_cash_reports,
     parse_flex_change_in_nav,
@@ -25,6 +26,8 @@ from app.ingestion.ibkr_gateway import GatewayAuthError, GatewayClient, current_
 from app.ingestion.reference_data import YFinanceProvider
 from app.repository.cash import upsert_cash_balances
 from app.repository.evidence import store_evidence
+from app.repository.flex_positions import store_flex_open_positions
+from app.repository.market_data import record_flex_close
 from app.repository.nav import upsert_daily_nav, upsert_nav_summary
 from app.repository.observations import append_fx_rate, append_price, instruments_for_price_refresh
 from app.repository.position_values import replace_cibc_holdings, upsert_position_values
@@ -32,6 +35,8 @@ from app.repository.positions import rebuild_derived_state, record_reconciliatio
 from app.repository.runs import latest_run_time, record_run
 from app.repository.transactions import append_transactions
 from app.services.instruments import enrich_missing_instruments
+from app.services.market_data import refresh_market_data, shared_flex_close
+from app.services.portfolio import get_portfolio
 from app.services.valuation import build_dashboard_data
 
 
@@ -72,6 +77,7 @@ def _ingest_flex_xml(conn, xml_text: str, source_key: str, ingest_kind: str = "a
     parsed_transactions = parse_flex_transactions(xml_text, source="ibkr_flex_%s" % source_key)
     parsed_positions = parse_flex_positions(xml_text)
     parsed_position_values = parse_flex_position_values(xml_text)
+    open_position_sets = parse_flex_open_position_sets(xml_text) if metadata.alignment_close else {}
     if not metadata.pnl_ready:
         parsed_position_values = [_without_cad_pnl(value) for value in parsed_position_values]
     parsed_cash_reports = parse_flex_cash_reports(xml_text)
@@ -86,6 +92,7 @@ def _ingest_flex_xml(conn, xml_text: str, source_key: str, ingest_kind: str = "a
         metadata.when_generated,
         ingested_at,
         evidence.content_hash,
+        flex_open_accounts=open_position_sets.keys(),
     )
     lots, positions = rebuild_derived_state(
         conn,
@@ -114,9 +121,16 @@ def _ingest_flex_xml(conn, xml_text: str, source_key: str, ingest_kind: str = "a
     )
     nav_summaries = upsert_nav_summary(conn, parsed_nav_summaries, evidence.content_hash, ingested_at)
     daily_nav_rows = upsert_daily_nav(conn, parsed_daily_nav, evidence.content_hash, ingested_at)
+    if metadata.alignment_close:
+        record_flex_close(conn, source_key, dt.date.fromisoformat(metadata.alignment_close).isoformat())
+        store_flex_open_positions(
+            conn, open_position_sets, snapshot_date,
+            metadata.when_generated, ingested_at, evidence.content_hash,
+        )
     return {
         "summary": summary,
         "snapshot_date": snapshot_date,
+        "statement_close": metadata.alignment_close,
         "statement_generated_at": metadata.when_generated,
         "pnl_ready": metadata.pnl_ready,
         "pnl_message": metadata.pnl_message,
@@ -271,6 +285,7 @@ def _refresh_transactions_for_logins(settings: Settings, conn, requested_logins)
     parsed_cash_reports_count = 0
     section_counts = []
     failures = []
+    statement_closes = {}
     refreshed_logins = 0
     lots = 0
     positions = 0
@@ -300,6 +315,7 @@ def _refresh_transactions_for_logins(settings: Settings, conn, requested_logins)
             parsed_positions_count += result["positions"]
             parsed_position_values_count += result["position_values"]
             parsed_cash_reports_count += result["cash_reports"]
+            statement_closes[login_name] = result["statement_close"]
             refreshed_logins += 1
         except Exception as exc:
             failures.append(str(_login_error(login_name, login.query_id, exc)))
@@ -349,6 +365,31 @@ def _refresh_transactions_for_logins(settings: Settings, conn, requested_logins)
                 failure_text,
             ),
         )
+    if requested_logins is None:
+        close = shared_flex_close(conn, settings.flex_logins)
+        if close and refreshed_logins == len(login_items) and set(statement_closes.values()) == {close}:
+            _run_market_refresh(settings, conn)
+        else:
+            details = ", ".join(
+                f"{name}: {statement_closes.get(name) or 'no dated statement'}"
+                for name, _ in login_items
+            )
+            with transaction(conn):
+                record_run(conn, "market_data", "skipped", f"Waiting for a shared Flex close. {details}")
+    return RedirectResponse("/", status_code=303)
+
+
+def _run_market_refresh(settings: Settings, conn) -> None:
+    try:
+        refresh_market_data(conn, settings.flex_logins, get_portfolio(conn).holdings)
+    except Exception as exc:
+        with transaction(conn):
+            record_run(conn, "market_data", "failed", str(exc))
+
+
+@router.post("/refresh/market-data")
+def refresh_market_data_route(settings: Settings = Depends(settings_dep), conn=Depends(db_conn)):
+    _run_market_refresh(settings, conn)
     return RedirectResponse("/", status_code=303)
 
 

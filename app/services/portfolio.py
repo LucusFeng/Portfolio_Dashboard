@@ -1,8 +1,10 @@
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
 import sqlite3
 
+from app.repository.market_data import aligned_flex_fx
 from app.repository.nav import latest_nav_summary
 from app.repository.observations import latest_fx_rate
 from app.repository.portfolio import latest_position_marks, latest_reconciliation_warnings
@@ -40,6 +42,9 @@ class HoldingRow:
     weight_by_value: Optional[float] = None
     weight_by_cost: Optional[float] = None
     price_source: Optional[str] = None
+    listing_exchange: Optional[str] = None
+    market_bar_date: Optional[str] = None
+    market_fx_source: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +63,8 @@ class AccountSummary:
     total_value_cad: Optional[float] = None
     contributions_total_cad: Optional[float] = None
     simple_return_pct: Optional[float] = None
+    has_cibc_seed_marks: bool = False
+    mixed_mark_dates: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,12 +98,17 @@ def to_cad(value: float, currency: str, usdcad: Optional[float]) -> Optional[flo
     return None
 
 
-def _holding(row: sqlite3.Row, usdcad: Optional[float]) -> HoldingRow:
+def _holding(
+    row: sqlite3.Row, usdcad: Optional[float], cibc_pnl_fx: Optional[float],
+) -> HoldingRow:
     flex_value_base = row["flex_value_base"]
     flex_value_native = row["flex_value_native"]
     has_flex_value = flex_value_base is not None and flex_value_native is not None
     currency = row["flex_native_currency"] or row["price_currency"] or row["instrument_currency"]
     price = row["price"]
+    value_source = row["value_source"]
+    snapshot_date = row["snapshot_date"]
+    position_fx = row["position_fx_rate"]
 
     market_value = None
     market_value_cad = None
@@ -136,7 +148,22 @@ def _holding(row: sqlite3.Row, usdcad: Optional[float]) -> HoldingRow:
     if market_value is not None and cost_basis is None:
         stale_reason = "missing cost basis"
 
-    cost_fx = row["position_fx_rate"] if row["value_source"] == "CIBC" else usdcad
+    if value_source == "CIBC":
+        market_price = row["market_price"]
+        if market_price is not None:
+            price = market_price
+            snapshot_date = row["market_bar_date"]
+            value_source = "CIBC Yahoo EOD"
+            position_fx = row["market_fx_rate"]
+            market_value = float(row["quantity"]) * market_price
+            market_value_cad = market_value * position_fx
+            unrealized_pnl = market_value - cost_basis if cost_basis is not None else None
+        if unrealized_pnl is not None:
+            unrealized_pnl_cad = to_cad(unrealized_pnl, currency, cibc_pnl_fx)
+            cad_pnl_status = "ready" if unrealized_pnl_cad is not None else "missing"
+        stale_reason = row["market_status"] or stale_reason
+
+    cost_fx = position_fx if row["value_source"] == "CIBC" else usdcad
     cost_basis_cad = to_cad(cost_basis, currency, cost_fx) if cost_basis is not None else None
     pct_return_usd = None
     if market_value is not None and cost_basis is not None and abs(cost_basis) > 1e-9:
@@ -161,14 +188,17 @@ def _holding(row: sqlite3.Row, usdcad: Optional[float]) -> HoldingRow:
         market_value_cad=market_value_cad,
         unrealized_pnl=unrealized_pnl,
         unrealized_pnl_cad=unrealized_pnl_cad,
-        value_source=row["value_source"],
+        value_source=value_source,
         stale_reason=stale_reason,
-        snapshot_date=row["snapshot_date"],
+        snapshot_date=snapshot_date,
         statement_generated_at=row["statement_generated_at"],
         ingested_at=row["ingested_at"],
         cad_pnl_status=cad_pnl_status,
         pnl_message=pnl_message,
         pct_return_usd=pct_return_usd,
+        listing_exchange=row["listing_exchange"],
+        market_bar_date=row["market_bar_date"],
+        market_fx_source=row["market_fx_source"],
     )
 
 
@@ -236,6 +266,11 @@ def _consolidate(holdings: List[HoldingRow]) -> List[HoldingRow]:
         cad_pnl_missing = bool(bucket["cad_pnl_missing"])
         cad_pnl_status = "pending" if cad_pnl_pending else "missing" if cad_pnl_missing else "ready"
         snapshot_dates = sorted(bucket["dates"])
+        prices = [price for price in bucket["prices"] if price is not None]
+        different_marks = (
+            len(prices) > 1
+            and Decimal(str(max(prices))) - Decimal(str(min(prices))) >= Decimal("0.01")
+        )
         total_cost_basis = float(bucket["cost_basis"])
         total_cost_basis_cad = float(bucket["cost_basis_cad"])
         pct_return_usd = None
@@ -282,7 +317,7 @@ def _consolidate(holdings: List[HoldingRow]) -> List[HoldingRow]:
                 stale_reason=(
                     "incomplete marks" if missing else
                     "mixed mark dates" if len(snapshot_dates) > 1 else
-                    "different account marks" if len(bucket["prices"]) > 1 else None
+                    "different account marks" if different_marks else None
                 ),
                 snapshot_date=", ".join(snapshot_dates) if snapshot_dates else None,
                 cad_pnl_status=cad_pnl_status,
@@ -309,7 +344,19 @@ def _with_weights(holdings: List[HoldingRow]) -> List[HoldingRow]:
 
 def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
     usdcad = latest_fx_rate(conn)
-    holdings = _with_weights([_holding(row, usdcad) for row in latest_position_marks(conn)])
+    position_marks = latest_position_marks(conn)
+    cibc_pnl_dates = {
+        row["market_bar_date"]
+        for row in position_marks
+        if row["value_source"] == "CIBC" and row["flex_native_currency"] == "USD"
+        and row["market_bar_date"] is not None
+    }
+    # CSV marks have no confirmed close date. Market marks can use Flex FX from their exact date.
+    cibc_pnl_fx = {date: aligned_flex_fx(conn, date) for date in cibc_pnl_dates}
+    holdings = _with_weights([
+        _holding(row, usdcad, cibc_pnl_fx.get(row["market_bar_date"]))
+        for row in position_marks
+    ])
     nav_summaries = latest_nav_summary(conn)
     account_twr = {int(row["account_id"]): row["twr"] for row in nav_summaries}
     accounts: Dict[int, Dict[str, object]] = {}
@@ -327,6 +374,7 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
                 "statement_generated_values": [],
                 "ingested_values": [],
                 "cad_pnl_pending": 0,
+                "has_cibc_seed_marks": False,
             },
         )
         if holding.market_value_cad is None:
@@ -335,6 +383,8 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
             bucket["market_value_cad"] = float(bucket["market_value_cad"]) + holding.market_value_cad
         if holding.snapshot_date:
             bucket["snapshot_dates"].add(holding.snapshot_date)
+        if holding.value_source == "CIBC":
+            bucket["has_cibc_seed_marks"] = True
         if holding.statement_generated_at:
             bucket["statement_generated_values"].append(holding.statement_generated_at)
         if holding.ingested_at:
@@ -355,6 +405,7 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
                 "statement_generated_values": [],
                 "ingested_values": [],
                 "cad_pnl_pending": 0,
+                "has_cibc_seed_marks": False,
             },
         )
         bucket["snapshot_dates"].add(row["to_date"])
@@ -377,6 +428,8 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
                 if account_twr.get(account_id) is not None
                 else None
             ),
+            has_cibc_seed_marks=bool(values["has_cibc_seed_marks"]),
+            mixed_mark_dates=values["account_broker"] == "CIBC" and len(values["snapshot_dates"]) > 1,
         )
         for account_id, values in sorted(
             accounts.items(),
@@ -403,6 +456,6 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
         last_ingestion_message=latest_run_message(conn),
         reconciliation_warnings=warnings,
         as_of_date=snapshot_dates[-1] if snapshot_dates else None,
-        has_mixed_snapshot_dates=len(snapshot_dates) > 1,
+        has_mixed_snapshot_dates=len(snapshot_dates) > 1 or any(summary.mixed_mark_dates for summary in summaries),
         has_pending_cad_pnl=any(summary.cad_pnl_pending > 0 for summary in summaries),
     )

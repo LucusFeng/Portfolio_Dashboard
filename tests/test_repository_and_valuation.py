@@ -42,7 +42,7 @@ def store_statement_fx(conn, fx_rate: float, snapshot_date: str = "2026-06-15", 
                 value_native=0,
                 value_base=value_base,
                 fx_rate_to_base=fx_rate,
-                quantity=0,
+                quantity=1 if value_base else 0,
                 conid="FXSEED",
                 mark_price=0,
             )

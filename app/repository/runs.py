@@ -13,14 +13,16 @@ def record_run(conn: sqlite3.Connection, kind: str, status: str, message: str) -
     )
 
 
-def latest_run_message(conn: sqlite3.Connection) -> Optional[str]:
+def latest_run_message(conn: sqlite3.Connection, *, market_data: bool = False) -> Optional[str]:
     row = conn.execute(
         """
         SELECT kind || ': ' || status || COALESCE(' - ' || message, '') AS message
         FROM ingestion_runs
+        WHERE (kind = 'market_data') = ?
         ORDER BY id DESC
         LIMIT 1
-        """
+        """,
+        (market_data,),
     ).fetchone()
     return row["message"] if row else None
 

@@ -1,5 +1,5 @@
 import sqlite3
-from typing import Iterable, Optional
+from typing import Collection, Iterable, Optional
 
 from app.models import ParsedCibcHoldings, ParsedInstrument, ParsedPositionValue
 from app.repository.instruments import upsert_account, upsert_alias, upsert_instrument
@@ -19,6 +19,7 @@ def upsert_position_values(
     *,
     broker: str = "IBKR",
     tax_type: str = "UNKNOWN",
+    flex_open_accounts: Optional[Collection[str]] = None,
 ) -> int:
     count = 0
     for value in parsed_values:
@@ -31,11 +32,12 @@ def upsert_position_values(
                 name=value.name,
                 currency=value.currency,
                 conid=value.conid,
+                listing_exchange=value.listing_exchange,
             ),
             prefer_existing_name=source == CIBC_HOLDINGS_SOURCE,
         )
         upsert_alias(conn, broker, value.symbol, instrument_id)
-        conn.execute(
+        cursor = conn.execute(
             """
             INSERT INTO position_values
                 (snapshot_date, account_id, instrument_id, value_native, value_base,
@@ -59,6 +61,11 @@ def upsert_position_values(
                 statement_generated_at = excluded.statement_generated_at,
                 ingested_at = excluded.ingested_at,
                 content_hash = excluded.content_hash
+            WHERE NOT EXISTS (
+                SELECT 1 FROM flex_open_position_snapshots fs
+                WHERE fs.account_id = position_values.account_id AND fs.close_date = position_values.snapshot_date
+                  AND (NOT ? OR COALESCE(excluded.statement_generated_at, '') < COALESCE(fs.statement_generated_at, ''))
+            )
             """,
             (
                 snapshot_date,
@@ -79,9 +86,10 @@ def upsert_position_values(
                 statement_generated_at,
                 ingested_at,
                 content_hash,
+                flex_open_accounts is None or value.account_external_id in flex_open_accounts,
             ),
         )
-        count += 1
+        count += cursor.rowcount
     return count
 
 

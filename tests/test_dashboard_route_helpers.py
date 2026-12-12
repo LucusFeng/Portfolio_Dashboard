@@ -52,7 +52,7 @@ def test_refresh_transactions_continues_after_one_login_fails(monkeypatch):
 
     dashboard_routes.refresh_transactions(settings=settings, conn=conn)
 
-    run = conn.execute("SELECT status, message FROM ingestion_runs ORDER BY id DESC LIMIT 1").fetchone()
+    run = conn.execute("SELECT status, message FROM ingestion_runs WHERE kind = 'transactions'").fetchone()
     source = conn.execute("SELECT source, COUNT(*) AS count FROM position_values GROUP BY source").fetchone()
 
     assert run["status"] == "partial_success"
@@ -139,6 +139,7 @@ def test_refresh_all_sleeps_between_login_calls(monkeypatch):
 
     monkeypatch.setattr(dashboard_routes, "FlexClient", FakeFlexClient)
     monkeypatch.setattr(dashboard_routes.time, "sleep", lambda seconds: events.append(("sleep", seconds)))
+    monkeypatch.setattr(dashboard_routes, "refresh_market_data", lambda *args: events.append(("market",)))
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     init_db(conn)
@@ -161,6 +162,7 @@ def test_refresh_all_sleeps_between_login_calls(monkeypatch):
         ("fetch", "query1-0072"),
         ("sleep", 10),
         ("fetch", "query2-9557"),
+        ("market",),
     ]
 
 

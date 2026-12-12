@@ -211,6 +211,7 @@ def parse_cibc_holdings(csv_text: str) -> ParsedCibcHoldings:
             fx_rate_to_base=float(rate), quantity=float(quantity), conid=None,
             mark_price=float(closing_price), cost_basis_price=float(average_cost),
             book_value_native=float(book_value),
+            listing_exchange=fields.get("market") or None,
         ))
 
     if not positions:

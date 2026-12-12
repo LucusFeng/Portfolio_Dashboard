@@ -60,26 +60,29 @@ def upsert_instrument(
                 """
                 UPDATE instruments
                 SET symbol = ?, name = COALESCE(?, name), asset_class = ?, currency = ?,
-                    isin = COALESCE(?, isin)
+                    isin = COALESCE(?, isin), listing_exchange = COALESCE(?, listing_exchange)
                 WHERE id = ?
                 """,
-                (symbol, instrument.name, asset_class, instrument.currency, instrument.isin, existing["id"]),
+                (symbol, instrument.name, asset_class, instrument.currency, instrument.isin,
+                 instrument.listing_exchange, existing["id"]),
             )
             return int(existing["id"])
 
     conn.execute(
         """
-        INSERT INTO instruments (symbol, name, asset_class, currency, conid, isin)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO instruments (symbol, name, asset_class, currency, conid, isin, listing_exchange)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(symbol, currency, asset_class) DO UPDATE SET
             name = CASE WHEN ? THEN COALESCE(instruments.name, excluded.name)
                         ELSE COALESCE(excluded.name, instruments.name) END,
             conid = COALESCE(excluded.conid, instruments.conid),
-            isin = COALESCE(excluded.isin, instruments.isin)
+            isin = COALESCE(excluded.isin, instruments.isin),
+            listing_exchange = CASE WHEN ? THEN COALESCE(instruments.listing_exchange, excluded.listing_exchange)
+                                    ELSE COALESCE(excluded.listing_exchange, instruments.listing_exchange) END
         """,
         (
             symbol, instrument.name, asset_class, instrument.currency, instrument.conid,
-            instrument.isin, prefer_existing_name,
+            instrument.isin, instrument.listing_exchange, prefer_existing_name, prefer_existing_name,
         ),
     )
     row = conn.execute(

@@ -31,10 +31,10 @@ def build_dashboard_data(conn: sqlite3.Connection) -> DashboardData:
     )
     total_cad = portfolio.grand_total_cad + cash.cash_total_cad
     contributions_total_cad = cash.contributions_total_cad
+    ibkr_accounts = [summary for summary in account_summaries if summary.account_broker == "IBKR"]
+    ibkr_total_cad = sum(summary.market_value_cad for summary in ibkr_accounts) + cash.cash_total_cad
     simple_return_pct = None
-    positions_complete = all(
-        summary.missing_prices == 0 for summary in account_summaries
-    )
+    positions_complete = all(summary.missing_prices == 0 for summary in ibkr_accounts)
     if (
         contributions_total_cad is not None
         and abs(contributions_total_cad) > 1e-9
@@ -42,7 +42,7 @@ def build_dashboard_data(conn: sqlite3.Connection) -> DashboardData:
         and positions_complete
     ):
         simple_return_pct = (
-            (total_cad - contributions_total_cad)
+            (ibkr_total_cad - contributions_total_cad)
             / contributions_total_cad
         ) * 100.0
 
@@ -79,11 +79,9 @@ def _with_account_returns(
     for summary in summaries:
         cash_row = cash_by_account.get(summary.account_id)
         cash_value = cash_row.net_cash_cad if cash_row is not None else 0.0
-        contributions = (
-            cash_row.contributions_total_cad
-            if cash_row is not None
-            else 0.0
-        )
+        contributions = 0.0 if summary.account_broker == "IBKR" else None
+        if cash_row is not None:
+            contributions = cash_row.contributions_total_cad
         total_value = None
         simple_return = None
         if summary.missing_prices == 0 and cash_value is not None:
@@ -120,6 +118,7 @@ def _with_account_returns(
         enriched.append(
             AccountSummary(
                 account_id=cash_row.account_id,
+                account_broker="IBKR",
                 account_label=cash_row.account_label,
                 market_value_cad=0.0,
                 missing_prices=0,

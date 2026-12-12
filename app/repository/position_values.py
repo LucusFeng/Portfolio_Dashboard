@@ -1,8 +1,11 @@
 import sqlite3
 from typing import Iterable, Optional
 
-from app.models import ParsedInstrument, ParsedPositionValue
+from app.models import ParsedCibcHoldings, ParsedInstrument, ParsedPositionValue
 from app.repository.instruments import upsert_account, upsert_alias, upsert_instrument
+
+
+CIBC_HOLDINGS_SOURCE = "cibc_csv_holdings"
 
 
 def upsert_position_values(
@@ -13,10 +16,13 @@ def upsert_position_values(
     statement_generated_at: Optional[str] = None,
     ingested_at: Optional[str] = None,
     content_hash: Optional[str] = None,
+    *,
+    broker: str = "IBKR",
+    tax_type: str = "UNKNOWN",
 ) -> int:
     count = 0
     for value in parsed_values:
-        account_id = upsert_account(conn, "IBKR", value.account_external_id, value.account_label)
+        account_id = upsert_account(conn, broker, value.account_external_id, value.account_label, tax_type)
         instrument_id = upsert_instrument(
             conn,
             ParsedInstrument(
@@ -26,16 +32,17 @@ def upsert_position_values(
                 currency=value.currency,
                 conid=value.conid,
             ),
+            prefer_existing_name=source == CIBC_HOLDINGS_SOURCE,
         )
-        upsert_alias(conn, "IBKR", value.symbol, instrument_id)
+        upsert_alias(conn, broker, value.symbol, instrument_id)
         conn.execute(
             """
             INSERT INTO position_values
                 (snapshot_date, account_id, instrument_id, value_native, value_base,
-                 native_currency, fx_rate_to_base, mark_price, cost_basis_price,
+                 native_currency, fx_rate_to_base, mark_price, cost_basis_price, book_value_native,
                  fifo_pnl_unrealized, unrealized_capital_gains_pnl, unrealized_fx_pnl,
                  quantity, source, statement_generated_at, ingested_at, content_hash)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(snapshot_date, account_id, instrument_id) DO UPDATE SET
                 value_native = excluded.value_native,
                 value_base = excluded.value_base,
@@ -43,6 +50,7 @@ def upsert_position_values(
                 fx_rate_to_base = excluded.fx_rate_to_base,
                 mark_price = excluded.mark_price,
                 cost_basis_price = excluded.cost_basis_price,
+                book_value_native = excluded.book_value_native,
                 fifo_pnl_unrealized = excluded.fifo_pnl_unrealized,
                 unrealized_capital_gains_pnl = excluded.unrealized_capital_gains_pnl,
                 unrealized_fx_pnl = excluded.unrealized_fx_pnl,
@@ -62,6 +70,7 @@ def upsert_position_values(
                 value.fx_rate_to_base,
                 value.mark_price,
                 value.cost_basis_price,
+                value.book_value_native,
                 value.fifo_pnl_unrealized,
                 value.unrealized_capital_gains_pnl,
                 value.unrealized_fx_pnl,
@@ -74,6 +83,36 @@ def upsert_position_values(
         )
         count += 1
     return count
+
+
+def replace_cibc_holdings(conn: sqlite3.Connection, snapshot: ParsedCibcHoldings, ingested_at: str) -> int:
+    account_id = upsert_account(
+        conn, "CIBC", snapshot.account_external_id, f"CIBC {snapshot.tax_type}", snapshot.tax_type,
+    )
+    latest = conn.execute(
+        """
+        SELECT snapshot_date, statement_generated_at
+        FROM position_values
+        WHERE account_id = ? AND source = ?
+        ORDER BY snapshot_date DESC, statement_generated_at DESC
+        LIMIT 1
+        """,
+        (account_id, CIBC_HOLDINGS_SOURCE),
+    ).fetchone()
+    if latest and (snapshot.snapshot_date, snapshot.reported_at) < (
+        latest["snapshot_date"], latest["statement_generated_at"] or "",
+    ):
+        raise ValueError("CIBC holdings upload is older than the current report.")
+    # The uploaded file describes the whole account, including any removed positions.
+    conn.execute(
+        "DELETE FROM position_values WHERE account_id = ? AND source = ?",
+        (account_id, CIBC_HOLDINGS_SOURCE),
+    )
+    return upsert_position_values(
+        conn, snapshot.positions, snapshot.snapshot_date, CIBC_HOLDINGS_SOURCE,
+        statement_generated_at=snapshot.reported_at, ingested_at=ingested_at,
+        broker="CIBC", tax_type=snapshot.tax_type,
+    )
 
 
 def latest_position_values(conn: sqlite3.Connection):

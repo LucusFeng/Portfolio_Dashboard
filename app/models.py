@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,17 @@ class ParsedPositionValue:
     fifo_pnl_unrealized: Optional[float] = None
     unrealized_capital_gains_pnl: Optional[float] = None
     unrealized_fx_pnl: Optional[float] = None
+    book_value_native: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class ParsedCibcHoldings:
+    account_external_id: str
+    tax_type: str
+    snapshot_date: str
+    reported_at: str
+    fx_rate_to_base: Optional[float]
+    positions: List[ParsedPositionValue]
 
 
 @dataclass(frozen=True)

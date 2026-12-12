@@ -6,6 +6,7 @@ from app.ingestion.cibc_csv import parse_cibc_transactions
 from app.ingestion.ibkr_flex import parse_flex_change_in_nav, parse_flex_daily_nav, parse_flex_transactions
 from app.models import ParsedCashReport, ParsedDailyNav, ParsedInstrument, ParsedPositionValue, ParsedTransaction
 from app.repository.cash import upsert_cash_balances
+from app.repository.db import SCHEMA_VERSION
 from app.repository.evidence import get_evidence, list_evidence, store_evidence
 from app.repository.instruments import upsert_instrument
 from app.repository.nav import daily_nav_series, latest_nav_summary, upsert_daily_nav, upsert_nav_summary
@@ -1142,7 +1143,7 @@ def test_schema_10_migration_preserves_transactions_and_adds_alignment_dates():
         "SELECT external_id, report_date, available_date, settle_date FROM transactions"
     ).fetchone()
 
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     assert {"report_date", "available_date", "settle_date"} <= columns
     assert row["external_id"] == "C1"
     assert row["report_date"] is None

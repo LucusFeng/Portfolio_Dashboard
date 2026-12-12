@@ -70,7 +70,7 @@ def latest_cash_balances(conn: sqlite3.Connection):
          AND l.currency = c.currency
          AND l.snapshot_date = c.snapshot_date
         JOIN accounts a ON a.id = c.account_id
-        WHERE ABS(c.ending_cash) > 1e-9
+        WHERE ABS(c.ending_cash) > 1e-9 AND a.broker = 'IBKR'
         ORDER BY a.label, c.currency
         """
     ).fetchall()
@@ -79,11 +79,13 @@ def latest_cash_balances(conn: sqlite3.Connection):
 def latest_fx_rate_to_base(conn: sqlite3.Connection):
     row = conn.execute(
         """
-        SELECT fx_rate_to_base
-        FROM position_values
-        WHERE fx_rate_to_base IS NOT NULL
-          AND UPPER(native_currency) = 'USD'
-        ORDER BY snapshot_date DESC, created_at DESC, id DESC
+        SELECT pv.fx_rate_to_base
+        FROM position_values pv
+        JOIN accounts a ON a.id = pv.account_id
+        WHERE pv.fx_rate_to_base IS NOT NULL
+          AND UPPER(pv.native_currency) = 'USD'
+          AND a.broker = 'IBKR'
+        ORDER BY pv.snapshot_date DESC, pv.created_at DESC, pv.id DESC
         LIMIT 1
         """
     ).fetchone()

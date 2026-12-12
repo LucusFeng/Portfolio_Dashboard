@@ -12,6 +12,8 @@ from app.repository.runs import latest_run_message
 @dataclass(frozen=True)
 class HoldingRow:
     account_id: Optional[int]
+    instrument_id: int
+    account_broker: Optional[str]
     account_label: str
     symbol: str
     name: str
@@ -37,11 +39,13 @@ class HoldingRow:
     pct_return_usd: Optional[float] = None
     weight_by_value: Optional[float] = None
     weight_by_cost: Optional[float] = None
+    price_source: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class AccountSummary:
     account_id: int
+    account_broker: str
     account_label: str
     market_value_cad: float
     missing_prices: int
@@ -132,13 +136,16 @@ def _holding(row: sqlite3.Row, usdcad: Optional[float]) -> HoldingRow:
     if market_value is not None and cost_basis is None:
         stale_reason = "missing cost basis"
 
-    cost_basis_cad = to_cad(cost_basis, currency, usdcad) if cost_basis is not None else None
+    cost_fx = row["position_fx_rate"] if row["value_source"] == "CIBC" else usdcad
+    cost_basis_cad = to_cad(cost_basis, currency, cost_fx) if cost_basis is not None else None
     pct_return_usd = None
     if market_value is not None and cost_basis is not None and abs(cost_basis) > 1e-9:
         pct_return_usd = ((market_value - cost_basis) / cost_basis) * 100.0
 
     return HoldingRow(
         account_id=int(row["account_id"]),
+        instrument_id=int(row["instrument_id"]),
+        account_broker=row["account_broker"],
         account_label=row["account_label"],
         symbol=row["symbol"],
         name=row["name"] or row["symbol"],
@@ -166,9 +173,9 @@ def _holding(row: sqlite3.Row, usdcad: Optional[float]) -> HoldingRow:
 
 
 def _consolidate(holdings: List[HoldingRow]) -> List[HoldingRow]:
-    grouped: Dict[Tuple[str, str], Dict[str, object]] = {}
+    grouped: Dict[Tuple[int, str], Dict[str, object]] = {}
     for holding in holdings:
-        key = (holding.symbol, holding.currency)
+        key = (holding.instrument_id, holding.currency)
         bucket = grouped.setdefault(
             key,
             {
@@ -177,12 +184,16 @@ def _consolidate(holdings: List[HoldingRow]) -> List[HoldingRow]:
                 "market_value": 0.0,
                 "market_value_cad": 0.0,
                 "unrealized_pnl": 0.0,
+                "missing_native_pnl": False,
                 "unrealized_pnl_cad": 0.0,
                 "cost_basis": 0.0,
                 "cost_basis_cad": 0.0,
                 "missing_cost_basis": False,
                 "missing": False,
                 "dates": set(),
+                "prices": set(),
+                "ibkr_holdings": [],
+                "sources": set(),
                 "cad_pnl_pending": False,
                 "cad_pnl_missing": False,
             },
@@ -190,6 +201,10 @@ def _consolidate(holdings: List[HoldingRow]) -> List[HoldingRow]:
         bucket["quantity"] = float(bucket["quantity"]) + holding.quantity
         if holding.snapshot_date:
             bucket["dates"].add(holding.snapshot_date)
+        bucket["prices"].add(holding.price)
+        if holding.account_broker == "IBKR":
+            bucket["ibkr_holdings"].append(holding)
+        bucket["sources"].add(holding.value_source)
         if holding.market_value is None or holding.market_value_cad is None:
             bucket["missing"] = True
         else:
@@ -203,11 +218,13 @@ def _consolidate(holdings: List[HoldingRow]) -> List[HoldingRow]:
                 bucket["cost_basis_cad"] = float(bucket["cost_basis_cad"]) + holding.cost_basis_cad
         if holding.unrealized_pnl is not None:
             bucket["unrealized_pnl"] = float(bucket["unrealized_pnl"]) + holding.unrealized_pnl
+        else:
+            bucket["missing_native_pnl"] = True
         if holding.cad_pnl_status == "pending":
             bucket["cad_pnl_pending"] = True
         elif holding.unrealized_pnl_cad is not None:
             bucket["unrealized_pnl_cad"] = float(bucket["unrealized_pnl_cad"]) + holding.unrealized_pnl_cad
-        elif holding.value_source == "IBKR Flex":
+        else:
             bucket["cad_pnl_missing"] = True
 
     rows = []
@@ -224,9 +241,24 @@ def _consolidate(holdings: List[HoldingRow]) -> List[HoldingRow]:
         pct_return_usd = None
         if not bool(bucket["missing_cost_basis"]) and abs(total_cost_basis) > 1e-9 and not missing:
             pct_return_usd = ((float(bucket["market_value"]) - total_cost_basis) / total_cost_basis) * 100.0
+        # The quote follows Flex for IBKR holdings. The totals still sum each broker's values.
+        if bucket["ibkr_holdings"]:
+            price_row = max(
+                (holding for holding in bucket["ibkr_holdings"] if holding.price is not None),
+                key=lambda holding: (
+                    holding.snapshot_date or "",
+                    holding.statement_generated_at or "",
+                    holding.ingested_at or "",
+                ),
+                default=None,
+            )
+        else:
+            price_row = sample if len(bucket["prices"]) == 1 else None
         rows.append(
             HoldingRow(
                 account_id=None,
+                instrument_id=sample.instrument_id,
+                account_broker=None,
                 account_label="All accounts",
                 symbol=sample.symbol,
                 name=sample.name,
@@ -237,13 +269,21 @@ def _consolidate(holdings: List[HoldingRow]) -> List[HoldingRow]:
                 avg_cost=None,
                 cost_basis=None if bool(bucket["missing_cost_basis"]) else total_cost_basis,
                 cost_basis_cad=None if bool(bucket["missing_cost_basis"]) else total_cost_basis_cad,
-                price=sample.price,
+                price=price_row.price if price_row is not None else None,
+                price_source=(
+                    price_row.value_source
+                    if price_row is not None and price_row.price is not None else None
+                ),
                 market_value=None if missing else float(bucket["market_value"]),
                 market_value_cad=None if missing else float(bucket["market_value_cad"]),
-                unrealized_pnl=float(bucket["unrealized_pnl"]),
+                unrealized_pnl=None if bucket["missing_native_pnl"] else float(bucket["unrealized_pnl"]),
                 unrealized_pnl_cad=None if cad_pnl_pending or cad_pnl_missing else float(bucket["unrealized_pnl_cad"]),
-                value_source="Mixed",
-                stale_reason="incomplete marks" if missing else None,
+                value_source=sample.value_source if len(bucket["sources"]) == 1 else "Mixed",
+                stale_reason=(
+                    "incomplete marks" if missing else
+                    "mixed mark dates" if len(snapshot_dates) > 1 else
+                    "different account marks" if len(bucket["prices"]) > 1 else None
+                ),
                 snapshot_date=", ".join(snapshot_dates) if snapshot_dates else None,
                 cad_pnl_status=cad_pnl_status,
                 pct_return_usd=pct_return_usd,
@@ -280,6 +320,7 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
             holding.account_id,
             {
                 "account_label": holding.account_label,
+                "account_broker": holding.account_broker,
                 "market_value_cad": 0.0,
                 "missing_prices": 0.0,
                 "snapshot_dates": set(),
@@ -307,6 +348,7 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
             account_id,
             {
                 "account_label": row["account_label"],
+                "account_broker": "IBKR",
                 "market_value_cad": 0.0,
                 "missing_prices": 0.0,
                 "snapshot_dates": set(),
@@ -322,6 +364,7 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
     summaries = [
         AccountSummary(
             account_id=account_id,
+            account_broker=str(values["account_broker"]),
             account_label=str(values["account_label"]),
             market_value_cad=float(values["market_value_cad"]),
             missing_prices=int(values["missing_prices"]),

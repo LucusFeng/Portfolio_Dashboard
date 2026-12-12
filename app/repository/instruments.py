@@ -45,7 +45,9 @@ def upsert_account(
     return int(row["id"])
 
 
-def upsert_instrument(conn: sqlite3.Connection, instrument: ParsedInstrument) -> int:
+def upsert_instrument(
+    conn: sqlite3.Connection, instrument: ParsedInstrument, *, prefer_existing_name: bool = False,
+) -> int:
     asset_class = normalize_asset_class(instrument.asset_class)
     symbol = instrument.symbol.upper()
     if instrument.conid:
@@ -70,11 +72,15 @@ def upsert_instrument(conn: sqlite3.Connection, instrument: ParsedInstrument) ->
         INSERT INTO instruments (symbol, name, asset_class, currency, conid, isin)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(symbol, currency, asset_class) DO UPDATE SET
-            name = COALESCE(excluded.name, instruments.name),
+            name = CASE WHEN ? THEN COALESCE(instruments.name, excluded.name)
+                        ELSE COALESCE(excluded.name, instruments.name) END,
             conid = COALESCE(excluded.conid, instruments.conid),
             isin = COALESCE(excluded.isin, instruments.isin)
         """,
-        (symbol, instrument.name, asset_class, instrument.currency, instrument.conid, instrument.isin),
+        (
+            symbol, instrument.name, asset_class, instrument.currency, instrument.conid,
+            instrument.isin, prefer_existing_name,
+        ),
     )
     row = conn.execute(
         """

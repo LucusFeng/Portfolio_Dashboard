@@ -1,5 +1,7 @@
 import sqlite3
 
+from app.repository.position_values import CIBC_HOLDINGS_SOURCE
+
 
 def latest_position_marks(conn: sqlite3.Connection):
     return conn.execute(
@@ -61,8 +63,8 @@ def latest_position_marks(conn: sqlite3.Connection):
             i.currency AS instrument_currency,
             pv.quantity,
             pos.quantity AS derived_quantity,
-            lc.avg_cost,
-            lc.cost_basis,
+            CASE WHEN pv.source = :cibc_seed THEN pv.cost_basis_price ELSE lc.avg_cost END AS avg_cost,
+            CASE WHEN pv.source = :cibc_seed THEN pv.book_value_native ELSE lc.cost_basis END AS cost_basis,
             lc.cost_currency,
             COALESCE(
                 pv.mark_price,
@@ -82,7 +84,8 @@ def latest_position_marks(conn: sqlite3.Connection):
             ev.pnl_ready,
             ev.pnl_message,
             ev.pnl_warning,
-            'IBKR Flex' AS value_source
+            CASE WHEN pv.source = :cibc_seed THEN 'CIBC' ELSE 'IBKR Flex' END AS value_source,
+            pv.fx_rate_to_base AS position_fx_rate
         FROM latest_value pv
         JOIN accounts a ON a.id = pv.account_id
         JOIN instruments i ON i.id = pv.instrument_id
@@ -93,6 +96,7 @@ def latest_position_marks(conn: sqlite3.Connection):
         LEFT JOIN lot_cost lc
           ON lc.account_id = pv.account_id
          AND lc.instrument_id = pv.instrument_id
+         AND pv.source != :cibc_seed
 
         UNION ALL
 
@@ -122,7 +126,8 @@ def latest_position_marks(conn: sqlite3.Connection):
             NULL AS pnl_ready,
             NULL AS pnl_message,
             NULL AS pnl_warning,
-            'Price' AS value_source
+            'Price' AS value_source,
+            NULL AS position_fx_rate
         FROM latest_position pos
         JOIN accounts a ON a.id = pos.account_id
         JOIN instruments i ON i.id = pos.instrument_id
@@ -131,6 +136,10 @@ def latest_position_marks(conn: sqlite3.Connection):
           ON lc.account_id = pos.account_id
          AND lc.instrument_id = pos.instrument_id
         WHERE a.broker != 'IBKR'
+          AND NOT EXISTS (
+              SELECT 1 FROM position_values seed
+              WHERE seed.account_id = pos.account_id AND seed.source = :cibc_seed
+          )
 
         UNION ALL
 
@@ -160,7 +169,8 @@ def latest_position_marks(conn: sqlite3.Connection):
             ev.pnl_ready,
             ev.pnl_message,
             ev.pnl_warning,
-            'IBKR Flex' AS value_source
+            'IBKR Flex' AS value_source,
+            NULL AS position_fx_rate
         FROM latest_position pos
         JOIN accounts a ON a.id = pos.account_id
         JOIN instruments i ON i.id = pos.instrument_id
@@ -175,7 +185,8 @@ def latest_position_marks(conn: sqlite3.Connection):
           AND pv.id IS NULL
 
         ORDER BY account_label, symbol
-        """
+        """,
+        {"cibc_seed": CIBC_HOLDINGS_SOURCE},
     ).fetchall()
 
 
@@ -236,8 +247,13 @@ def open_lot_marks(conn: sqlite3.Connection):
           ON pv.account_id = l.account_id
          AND pv.instrument_id = l.instrument_id
         WHERE l.remaining_qty > 1e-9
+          AND NOT EXISTS (
+              SELECT 1 FROM position_values seed
+              WHERE seed.account_id = l.account_id AND seed.source = :cibc_seed
+          )
         ORDER BY a.label, i.symbol, l.open_date, l.id
-        """
+        """,
+        {"cibc_seed": CIBC_HOLDINGS_SOURCE},
     ).fetchall()
 
 
@@ -246,13 +262,14 @@ def contribution_events(conn: sqlite3.Connection):
     return conn.execute(
         """
         SELECT
-            COALESCE(available_date, report_date, settle_date, txn_date) AS contribution_date,
-            currency,
-            SUM(amount) AS amount
-        FROM transactions
-        WHERE txn_type IN ('DEPOSIT', 'WITHDRAWAL')
-        GROUP BY COALESCE(available_date, report_date, settle_date, txn_date), currency
-        ORDER BY contribution_date, currency
+            COALESCE(t.available_date, t.report_date, t.settle_date, t.txn_date) AS contribution_date,
+            t.currency,
+            SUM(t.amount) AS amount
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        WHERE t.txn_type IN ('DEPOSIT', 'WITHDRAWAL') AND a.broker = 'IBKR'
+        GROUP BY contribution_date, t.currency
+        ORDER BY contribution_date, t.currency
         """
     ).fetchall()
 
@@ -267,7 +284,7 @@ def contribution_cashflows_by_account(conn: sqlite3.Connection):
             SUM(t.amount) AS amount
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
-        WHERE t.txn_type IN ('DEPOSIT', 'WITHDRAWAL')
+        WHERE t.txn_type IN ('DEPOSIT', 'WITHDRAWAL') AND a.broker = 'IBKR'
         GROUP BY t.account_id, a.label, t.currency
         ORDER BY a.label, t.currency
         """

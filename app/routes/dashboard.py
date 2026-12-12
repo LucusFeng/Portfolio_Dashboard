@@ -8,7 +8,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.config import Settings, get_settings
 from app.db import connect, init_db, reset_db, transaction
-from app.ingestion.cibc_csv import parse_cibc_transactions
+from app.ingestion.cibc_csv import parse_cibc_holdings, parse_cibc_transactions
 from app.ingestion.ibkr_flex import (
     FlexClient,
     parse_flex_statement_metadata,
@@ -27,7 +27,7 @@ from app.repository.cash import upsert_cash_balances
 from app.repository.evidence import store_evidence
 from app.repository.nav import upsert_daily_nav, upsert_nav_summary
 from app.repository.observations import append_fx_rate, append_price, instruments_for_price_refresh
-from app.repository.position_values import upsert_position_values
+from app.repository.position_values import replace_cibc_holdings, upsert_position_values
 from app.repository.positions import rebuild_derived_state, record_reconciliation
 from app.repository.runs import latest_run_time, record_run
 from app.repository.transactions import append_transactions
@@ -379,6 +379,24 @@ async def upload_cibc(file: UploadFile = File(...), conn=Depends(db_conn)):
     except Exception as exc:
         with transaction(conn):
             record_run(conn, "cibc_csv", "failed", str(exc))
+    return RedirectResponse("/", status_code=303)
+
+
+@router.post("/upload/cibc-holdings")
+async def upload_cibc_holdings(file: UploadFile = File(...), conn=Depends(db_conn)):
+    try:
+        content = (await file.read()).decode("utf-8-sig")
+        snapshot = parse_cibc_holdings(content)
+        ingested_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        with transaction(conn):
+            count = replace_cibc_holdings(conn, snapshot, ingested_at)
+            record_run(
+                conn, "cibc_holdings", "success",
+                f"Loaded {count} CIBC holdings from the {snapshot.snapshot_date} report.",
+            )
+    except Exception as exc:
+        with transaction(conn):
+            record_run(conn, "cibc_holdings", "failed", str(exc))
     return RedirectResponse("/", status_code=303)
 
 

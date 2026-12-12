@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 TABLES = [
     "nav_summary",
@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS position_values (
     fx_rate_to_base REAL,
     mark_price REAL,
     cost_basis_price REAL,
+    book_value_native REAL,
     fifo_pnl_unrealized REAL,
     unrealized_capital_gains_pnl REAL,
     unrealized_fx_pnl REAL,
@@ -321,9 +322,11 @@ def init_db(conn: sqlite3.Connection) -> None:
         _migrate_11_to_12(conn)
     elif version == 11:
         _migrate_11_to_12(conn)
-    elif version != SCHEMA_VERSION:
+    elif version not in (12, SCHEMA_VERSION):
         _drop_app_tables(conn)
     conn.executescript(SCHEMA)
+    if version in (8, 9, 10, 11, 12):
+        _migrate_12_to_13(conn)
     conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
     conn.commit()
 
@@ -414,6 +417,12 @@ def _migrate_11_to_12(conn: sqlite3.Connection) -> None:
     }
     if "settle_date" not in existing:
         conn.execute("ALTER TABLE transactions ADD COLUMN settle_date TEXT")
+
+
+def _migrate_12_to_13(conn: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(position_values)")}
+    if "book_value_native" not in columns:
+        conn.execute("ALTER TABLE position_values ADD COLUMN book_value_native REAL")
 
 
 def reset_db(conn: sqlite3.Connection) -> None:

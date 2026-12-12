@@ -121,7 +121,7 @@
       <h1>Portfolio Dashboard</h1>
       <p>Transaction-first local portfolio platform, normalized to CAD.</p>
       {% if data.as_of_date %}
-        <p class="asof">Data as of {{ data.as_of_date }} market close{% if data.has_mixed_snapshot_dates %} - accounts have mixed close dates{% endif %}{% if data.has_pending_cad_pnl %} - CAD PnL pending{% endif %}</p>
+        <p class="asof">Latest snapshot: {{ data.as_of_date }}{% if data.has_mixed_snapshot_dates %} (mixed account dates){% endif %}{% if data.has_pending_cad_pnl %} - CAD PnL pending{% endif %}</p>
       {% endif %}
       {% if data.last_ingestion_message %}
         <p class="muted">Last run: {{ data.last_ingestion_message }}</p>
@@ -139,16 +139,16 @@
         <input type="text" name="source_label" value="login1" aria-label="Flex source label">
         <button class="secondary" type="submit">Upload Flex XML</button>
       </form>
-      <form class="upload" method="post" action="/upload/cibc" enctype="multipart/form-data">
-        <input type="file" name="file" accept=".csv">
-        <button class="secondary" type="submit">Upload CIBC CSV</button>
+      <form class="upload" method="post" action="/upload/cibc-holdings" enctype="multipart/form-data">
+        <input type="file" name="file" accept=".csv" aria-label="CIBC holdings CSV" required>
+        <button class="secondary" type="submit">Upload CIBC Holdings CSV</button>
       </form>
     </div>
   </header>
 
   <main>
     {% if data.has_mixed_snapshot_dates %}
-      <div class="banner">Accounts are showing different close dates. Consolidated totals blend the latest available complete data per account; see Accounts for details.</div>
+      <div class="banner">Consolidated totals include snapshots from different dates. See Accounts for the date of each snapshot.</div>
     {% endif %}
     {% if data.has_pending_cad_pnl %}
       <div class="banner">IBKR CAD PnL is pending for one or more holdings. Values, cash, quantities, and USD PnL are still populated; CAD PnL will backfill when IBKR publishes it.</div>
@@ -163,11 +163,11 @@
         <strong>${{ "%.2f"|format(data.total_cad) }}</strong>
       </div>
       <div class="stat">
-        <span class="muted">TWR</span>
+        <span class="muted">TWR (IBKR)</span>
         <strong class="{% if data.time_weighted_return_pct is not none and data.time_weighted_return_pct > 0 %}profit{% elif data.time_weighted_return_pct is not none and data.time_weighted_return_pct < 0 %}loss{% endif %}">{% if data.time_weighted_return_pct is not none %}{{ "%.2f"|format(data.time_weighted_return_pct) }}%{% else %}-{% endif %}</strong>
       </div>
       <div class="stat">
-        <span class="muted">Simple Return</span>
+        <span class="muted">Simple Return (IBKR)</span>
         <strong class="{% if data.simple_return_pct is not none and data.simple_return_pct > 0 %}profit{% elif data.simple_return_pct is not none and data.simple_return_pct < 0 %}loss{% endif %}">{% if data.simple_return_pct is not none %}{{ "%.2f"|format(data.simple_return_pct) }}%{% else %}-{% endif %}</strong>
       </div>
       <div class="stat">
@@ -175,12 +175,12 @@
         <strong>{% if data.latest_fx_rate %}{{ "%.4f"|format(data.latest_fx_rate) }}{% else %}<span class="warn">missing</span>{% endif %}</strong>
       </div>
       <div class="stat">
-        <span class="muted">Contributions CAD</span>
+        <span class="muted">Contributions CAD (IBKR)</span>
         <strong>{% if data.contributions_total_cad is not none %}${{ "%.2f"|format(data.contributions_total_cad) }}{% else %}-{% endif %}</strong>
       </div>
       <div class="stat">
         <span class="muted">Holdings</span>
-        <strong>{{ data.holdings|length }}</strong>
+        <strong>{{ data.consolidated|length }}</strong>
       </div>
     </div>
 
@@ -188,13 +188,13 @@
       <h2>Accounts</h2>
       {% if data.account_summaries %}
       <table>
-        <thead><tr><th>Account</th><th>As of close</th><th>Statement generated</th><th>Ingested</th><th class="num">Positions CAD</th><th class="num">Cash CAD</th><th class="num">Total value CAD</th><th class="num">Contributions CAD</th><th class="num">TWR</th><th class="num">Simple Return</th><th class="num">Missing marks</th><th class="num">CAD PnL pending</th></tr></thead>
+        <thead><tr><th>Account</th><th>Snapshot date</th><th>Statement / report time</th><th>Ingested</th><th class="num">Positions CAD</th><th class="num">Cash CAD</th><th class="num">Total value CAD</th><th class="num">Contributions CAD</th><th class="num">TWR</th><th class="num">Simple Return</th><th class="num">Missing marks</th><th class="num">CAD PnL pending</th></tr></thead>
         <tbody>
           {% for account in data.account_summaries %}
           <tr>
             <td>{{ account.account_label }}</td>
-            <td>{% if account.snapshot_date %}{{ account.snapshot_date }}{% else %}-{% endif %}</td>
-            <td>{% if account.statement_generated_at %}{{ account.statement_generated_at }}{% else %}-{% endif %}</td>
+            <td>{% if account.snapshot_date %}{{ account.snapshot_date }}{% if account.account_broker == "CIBC" and account.statement_generated_at %} (CSV report){% endif %}{% else %}-{% endif %}</td>
+            <td>{% if account.statement_generated_at %}{{ account.statement_generated_at }}{% if account.account_broker == "CIBC" %} ET{% endif %}{% else %}-{% endif %}</td>
             <td>{% if account.ingested_at %}{{ account.ingested_at }}{% else %}-{% endif %}</td>
             <td class="num">${{ "%.2f"|format(account.market_value_cad) }}</td>
             <td class="num">{% if account.cash_value_cad is not none %}${{ "%.2f"|format(account.cash_value_cad) }}{% else %}-{% endif %}</td>
@@ -209,7 +209,7 @@
         </tbody>
       </table>
       {% else %}
-        <div class="empty">No positions yet. Configure IBKR Flex credentials or upload CIBC CSV, then refresh transactions.</div>
+        <div class="empty">No account snapshots yet.</div>
       {% endif %}
     </section>
 
@@ -276,7 +276,7 @@
           <tr>
             <th>Symbol</th><th>Name</th><th>Class</th><th class="num">Qty</th>
             <th>Value source</th><th class="num">Price</th><th class="num">Value</th>
-            <th class="num">Value CAD</th><th class="num">% Gain/Loss</th><th class="num">USD PnL</th><th class="num">CAD PnL</th><th>Status</th>
+            <th class="num">Value CAD</th><th class="num">% Gain/Loss</th><th class="num">Native PnL</th><th class="num">CAD PnL</th><th>Status</th>
           </tr>
         </thead>
         <tbody>
@@ -287,7 +287,7 @@
             <td>{{ row.asset_class }}</td>
             <td class="num">{{ "%.4f"|format(row.quantity) }}</td>
             <td>{{ row.value_source }}</td>
-            <td class="num">{% if row.price is not none %}{{ "%.2f"|format(row.price) }} {{ row.currency }}{% else %}-{% endif %}</td>
+            <td class="num">{% if row.price is not none %}{{ "%.2f"|format(row.price) }} {{ row.currency }}{% if row.value_source != row.price_source %}<br><small class="muted">{{ row.price_source }}</small>{% endif %}{% else %}-{% endif %}</td>
             <td class="num">{% if row.market_value is not none %}{{ "%.2f"|format(row.market_value) }} {{ row.currency }}{% else %}-{% endif %}</td>
             <td class="num">{% if row.market_value_cad is not none %}${{ "%.2f"|format(row.market_value_cad) }}{% else %}-{% endif %}</td>
             <td class="num{% if row.pct_return_usd is not none and row.pct_return_usd > 0 %} profit{% elif row.pct_return_usd is not none and row.pct_return_usd < 0 %} loss{% endif %}">{% if row.pct_return_usd is not none %}{{ "%.2f"|format(row.pct_return_usd) }}%{% else %}-{% endif %}</td>
@@ -308,7 +308,7 @@
             <th>Account</th><th>Symbol</th><th>Name</th><th>Class</th><th class="num">Qty</th>
             <th class="num">Avg cost</th><th class="num">Cost basis</th><th>Value source</th>
             <th class="num">Price</th><th class="num">Value</th><th class="num">Value CAD</th>
-            <th class="num">% Gain/Loss</th><th class="num">USD PnL</th><th class="num">CAD PnL</th><th>Status</th>
+            <th class="num">% Gain/Loss</th><th class="num">Native PnL</th><th class="num">CAD PnL</th><th>Status</th>
           </tr>
         </thead>
         <tbody>

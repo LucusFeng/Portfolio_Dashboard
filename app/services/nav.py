@@ -83,8 +83,10 @@ def contribution_cashflows_cad(conn: sqlite3.Connection, account_id: Optional[in
                     WHEN t.currency = 'USD' THEN t.amount * COALESCE((
                         SELECT pv.fx_rate_to_base
                         FROM position_values pv
+                        JOIN accounts fx_account ON fx_account.id = pv.account_id
                         WHERE pv.fx_rate_to_base IS NOT NULL
                           AND pv.native_currency = 'USD'
+                          AND fx_account.broker = 'IBKR'
                         ORDER BY pv.snapshot_date DESC, pv.id DESC
                         LIMIT 1
                     ), (
@@ -98,7 +100,9 @@ def contribution_cashflows_cad(conn: sqlite3.Connection, account_id: Optional[in
                 END
             ) AS amount_cad
         FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
         WHERE t.txn_type IN ('DEPOSIT', 'WITHDRAWAL')
+          AND a.broker = 'IBKR'
           %s
         GROUP BY COALESCE(t.available_date, t.report_date, t.txn_date)
         ORDER BY flow_date

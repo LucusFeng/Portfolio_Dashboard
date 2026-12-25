@@ -5,11 +5,13 @@ from fastapi import FastAPI
 from app.config import get_settings
 from app.db import connect, init_db, transaction
 from app.repository.observations import append_fx_rate
+from app.routes.api import router as api_router
 from app.routes.dashboard import router as dashboard_router
 
 
 app = FastAPI(title="Personal Investment Ecosystem")
 app.include_router(dashboard_router)
+app.include_router(api_router)
 
 
 @app.on_event("startup")

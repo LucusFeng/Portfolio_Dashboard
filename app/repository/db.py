@@ -353,12 +353,30 @@ CREATE TABLE IF NOT EXISTS cibc_market_marks (
 """
 
 
-def connect(database_path: str) -> sqlite3.Connection:
-    Path(database_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(database_path, check_same_thread=False)
+def connect(database_path: str, *, read_only: bool = False) -> sqlite3.Connection:
+    path = Path(database_path)
+    if read_only:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(database_path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+@contextmanager
+def read_snapshot(database_path: str) -> Iterator[sqlite3.Connection]:
+    conn = connect(database_path, read_only=True)
+    try:
+        conn.execute("BEGIN")
+        yield conn
+    finally:
+        conn.close()
+
+
+def get_schema_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
 
 def _drop_app_tables(conn: sqlite3.Connection) -> None:
@@ -369,7 +387,7 @@ def _drop_app_tables(conn: sqlite3.Connection) -> None:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    version = get_schema_version(conn)
     if version == 8:
         _migrate_8_to_9(conn)
         _migrate_9_to_10(conn)

@@ -3,13 +3,16 @@ from typing import List, Optional
 
 import sqlite3
 
+from app.repository.db import get_schema_version
 from app.repository.runs import latest_run_message
 from app.services.batch_pnl import LotPnlRow, get_batch_pnl
 from app.services.cash import CashData, get_cash
 from app.services.growth import ContributionWealthPoint, get_contribution_wealth_series
 from app.services.market_data import PriceCheck, price_check_warnings
 from app.services.nav import get_consolidated_twr
-from app.services.portfolio import AccountSummary, PortfolioData, get_portfolio
+from app.services.portfolio import (
+    AccountSummary, PortfolioData, PortfolioFreshness, get_portfolio, get_portfolio_freshness,
+)
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,24 @@ class DashboardData(PortfolioData):
     time_weighted_return_pct: Optional[float]
     market_data_message: Optional[str]
     price_checks: List[PriceCheck]
+
+
+@dataclass(frozen=True)
+class DashboardMeta(PortfolioFreshness):
+    market_data_message: Optional[str]
+    schema_version: int
+
+
+def build_dashboard_meta(conn: sqlite3.Connection) -> DashboardMeta:
+    freshness = get_portfolio_freshness(conn)
+    return DashboardMeta(
+        as_of_date=freshness.as_of_date,
+        has_mixed_snapshot_dates=freshness.has_mixed_snapshot_dates,
+        has_pending_cad_pnl=freshness.has_pending_cad_pnl,
+        last_ingestion_message=freshness.last_ingestion_message,
+        market_data_message=latest_run_message(conn, market_data=True),
+        schema_version=get_schema_version(conn),
+    )
 
 
 def build_dashboard_data(conn: sqlite3.Connection) -> DashboardData:

@@ -161,7 +161,7 @@ that folder for Git work.
 ## 8. Start The App
 
 ```bash
-python -m uvicorn app.main:app --reload
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 Expected output includes:
@@ -182,6 +182,19 @@ http://127.0.0.1:8000
 ```
 
 You should see the dashboard.
+
+### Read the JSON API
+
+```bash
+curl --fail http://127.0.0.1:8000/api/meta
+curl --fail http://127.0.0.1:8000/api/dashboard
+```
+
+`/api/meta` returns snapshot dates, data-quality flags, run messages, and the database schema
+version. `/api/dashboard` returns the facts behind the dashboard. Keep the server bound to
+`127.0.0.1`. The API has no authentication and is intended for clients running on your machine.
+See the [Phase 3.0 API spec](phase-3-dev-notes-and-specs/phase3.0-json-api-foundation-spec.md)
+for units and coverage.
 
 ## 10. Quick Test With Sample CIBC CSV
 

@@ -90,6 +90,14 @@ class PortfolioData:
     has_pending_cad_pnl: bool
 
 
+@dataclass(frozen=True)
+class PortfolioFreshness:
+    as_of_date: Optional[str]
+    has_mixed_snapshot_dates: bool
+    has_pending_cad_pnl: bool
+    last_ingestion_message: Optional[str]
+
+
 def to_cad(value: float, currency: str, usdcad: Optional[float]) -> Optional[float]:
     if currency.upper() == "CAD":
         return value
@@ -342,8 +350,7 @@ def _with_weights(holdings: List[HoldingRow]) -> List[HoldingRow]:
     return weighted
 
 
-def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
-    usdcad = latest_fx_rate(conn)
+def _get_holdings(conn: sqlite3.Connection, usdcad: Optional[float]) -> List[HoldingRow]:
     position_marks = latest_position_marks(conn)
     cibc_pnl_dates = {
         row["market_bar_date"]
@@ -353,10 +360,13 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
     }
     # CSV marks have no confirmed close date. Market marks can use Flex FX from their exact date.
     cibc_pnl_fx = {date: aligned_flex_fx(conn, date) for date in cibc_pnl_dates}
-    holdings = _with_weights([
+    return [
         _holding(row, usdcad, cibc_pnl_fx.get(row["market_bar_date"]))
         for row in position_marks
-    ])
+    ]
+
+
+def _get_account_summaries(conn: sqlite3.Connection, holdings: List[HoldingRow]) -> List[AccountSummary]:
     nav_summaries = latest_nav_summary(conn)
     account_twr = {int(row["account_id"]): row["twr"] for row in nav_summaries}
     accounts: Dict[int, Dict[str, object]] = {}
@@ -412,7 +422,7 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
         if row["ingested_at"]:
             bucket["ingested_values"].append(row["ingested_at"])
 
-    summaries = [
+    return [
         AccountSummary(
             account_id=account_id,
             account_broker=str(values["account_broker"]),
@@ -436,7 +446,28 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
             key=lambda item: str(item[1]["account_label"]),
         )
     ]
-    snapshot_dates = sorted({summary.snapshot_date for summary in summaries if summary.snapshot_date})
+
+
+def _freshness(conn: sqlite3.Connection, summaries: List[AccountSummary]) -> PortfolioFreshness:
+    snapshot_dates = {summary.snapshot_date for summary in summaries if summary.snapshot_date}
+    return PortfolioFreshness(
+        as_of_date=max(snapshot_dates, default=None),
+        has_mixed_snapshot_dates=len(snapshot_dates) > 1 or any(summary.mixed_mark_dates for summary in summaries),
+        has_pending_cad_pnl=any(summary.cad_pnl_pending > 0 for summary in summaries),
+        last_ingestion_message=latest_run_message(conn),
+    )
+
+
+def get_portfolio_freshness(conn: sqlite3.Connection) -> PortfolioFreshness:
+    holdings = _get_holdings(conn, latest_fx_rate(conn))
+    return _freshness(conn, _get_account_summaries(conn, holdings))
+
+
+def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
+    usdcad = latest_fx_rate(conn)
+    holdings = _with_weights(_get_holdings(conn, usdcad))
+    summaries = _get_account_summaries(conn, holdings)
+    freshness = _freshness(conn, summaries)
     warnings = [
         ReconciliationWarning(
             row["account_label"],
@@ -453,9 +484,9 @@ def get_portfolio(conn: sqlite3.Connection) -> PortfolioData:
         consolidated=_with_weights(_consolidate(holdings)),
         grand_total_cad=sum(summary.market_value_cad for summary in summaries),
         latest_fx_rate=usdcad,
-        last_ingestion_message=latest_run_message(conn),
+        last_ingestion_message=freshness.last_ingestion_message,
         reconciliation_warnings=warnings,
-        as_of_date=snapshot_dates[-1] if snapshot_dates else None,
-        has_mixed_snapshot_dates=len(snapshot_dates) > 1 or any(summary.mixed_mark_dates for summary in summaries),
-        has_pending_cad_pnl=any(summary.cad_pnl_pending > 0 for summary in summaries),
+        as_of_date=freshness.as_of_date,
+        has_mixed_snapshot_dates=freshness.has_mixed_snapshot_dates,
+        has_pending_cad_pnl=freshness.has_pending_cad_pnl,
     )

@@ -1,0 +1,9 @@
+<nav class="portfolio-nav" aria-label="Portfolio">
+  {% for key, path, label in [
+    ("ledger", "/", "Ledger"),
+    ("overview", "/overview", "Overview"),
+    ("analyst", "/analyst", "Portfolio Analyst")
+  ] %}
+    <a href="{{ path }}"{% if active == key %} aria-current="page"{% endif %}>{{ label }}</a>
+  {% endfor %}
+</nav>

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} | Portfolio Dashboard</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body class="analysis-page">
+  {% include "_nav.html" %}
+  <main>
+    <header>
+      <h1>{{ title }}</h1>
+      <p>Latest snapshot: {{ page_data.as_of_date or "-" }}{% if page_data.has_mixed_snapshot_dates %} (mixed account dates){% endif %}{% if page_data.has_pending_cad_pnl %} - CAD PnL pending{% endif %}</p>
+    </header>
+    <div class="chart-regions">
+      {% block content %}{% endblock %}
+    </div>
+  </main>
+  <script id="page-data" type="application/json">{{ page_data | tojson }}</script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+:root {
+  color-scheme: light;
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --ink: #17202a;
+  --muted: #667085;
+  --line: #d9dee7;
+  --accent: #0f766e;
+  --warn: #b45309;
+  --bad: #b91c1c;
+  --profit: #047857;
+  --loss: #b91c1c;
+  --series-1: #0f766e;
+  --series-2: #2563eb;
+  --series-3: #b45309;
+  --series-4: #7c3aed;
+  --series-5: #be185d;
+  --series-6: #475569;
+  --grid: #e5e7eb;
+  --space-sm: 8px;
+  --space-md: 16px;
+  --space-lg: 24px;
+}

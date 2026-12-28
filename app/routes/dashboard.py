@@ -205,7 +205,7 @@ def db_conn(settings: Settings = Depends(settings_dep)):
 def dashboard(request: Request, conn=Depends(db_conn)):
     return templates.TemplateResponse(
         "dashboard.html",
-        {"request": request, "data": build_dashboard_data(conn)},
+        {"request": request, "data": build_dashboard_data(conn), "active": "ledger"},
     )
 
 

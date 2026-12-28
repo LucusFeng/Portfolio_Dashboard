@@ -1,0 +1,60 @@
+.portfolio-nav {
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 12px 24px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.portfolio-nav a {
+  color: var(--ink);
+  padding: 10px 12px;
+  border-bottom: 3px solid transparent;
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.portfolio-nav a:hover,
+.portfolio-nav a[aria-current="page"] {
+  color: var(--accent);
+}
+
+.portfolio-nav a[aria-current="page"] {
+  border-color: var(--accent);
+}
+
+.analysis-page {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.analysis-page main {
+  box-sizing: border-box;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: var(--space-lg);
+}
+
+.analysis-page h1 { margin: 0; font-size: 28px; }
+.analysis-page p { margin: var(--space-sm) 0 var(--space-lg); font-weight: 700; }
+
+.chart-regions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  gap: var(--space-md);
+}
+
+.chart-regions section {
+  min-height: 240px;
+  padding: var(--space-md);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.chart-regions h2 { margin: 0; font-size: 18px; }
